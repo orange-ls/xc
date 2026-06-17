@@ -242,7 +242,7 @@ def getQryTimeRange(saveDir, keyWord, timeFmtStr, user=""):
         2.n年的数据需要在>n年下载才无需进行替换
         3.如有跨年情况，上次为20211228下载的2021年数据，本次需要下载到2022年数据，则2021年数据需要重新下载，在下次执行时即不需要
         """
-        fileList = glob.glob(f"{saveDir}\\{user}_{keyWord}（*）.xlsx")
+        fileList = glob.glob(f"{saveDir}\\{user}_*{keyWord}（*）.xlsx")
         # totalYearList：从2021年到当年的所有年
         totalYearList = list(pd.period_range(2021, nowday.year, freq="Y").year)
         totalYearList = [str(i) for i in totalYearList]
@@ -267,7 +267,10 @@ def getQryTimeRange(saveDir, keyWord, timeFmtStr, user=""):
                     deleteFileList.append(filePath)
         # 汇总表目录中从2021-当年的数据，除去已经存在并校验的数据，缺失的年份需重新下载
         for i in existYear:
-            totalYearList.remove(i)
+            try:
+                totalYearList.remove(i)
+            except ValueError:
+                pass
         downYearList.extend(totalYearList)
         # return 下载的年份列表，需要删除的文件列表
         return downYearList, deleteFileList
@@ -1239,6 +1242,11 @@ def calDataStep2(df, BO_file):
     :param BO_file: BusinessObjects采购信息下载路径
     :return:处理后的df，BO采购信息字典{批次：[下单合同号, 项目名称, 评审二代]}，BO下单合同号对应的运输方式字典{下单合同号：运输方式}
     """
+        # 最小新增：折让数据隔离，不参与BO匹配避免覆盖
+    mask_zhe = df["下单合同号"] == "折让"
+    df_zhe = df[mask_zhe].copy()
+    df = df[~mask_zhe]
+    
     # reg = "|".join(ignoreCharsList)
     reg = "".join(ignoreCharsList)
     # 读取BO下载的采购信息，忽略“华为_厂商PO号”部分特殊字符，将长度过低的数据去除
@@ -1281,6 +1289,8 @@ def calDataStep2(df, BO_file):
 
     # # 判断是否有数据未匹配到
     # flag = df.query("下单合同号 == ''").empty
+    # 合并折让数据
+    df = pd.concat([df, df_zhe], ignore_index=True)
 
     # 清理内存
     gc.collect()
@@ -1293,6 +1303,10 @@ def calDataStep2_crm(df, crm_file, matchDict):
     :param matchDict: BO采购信息字典{批次：[下单合同号, 项目名称, 评审二代]}
     :return: 处理后的df
     """
+    mask_zhe = df["下单合同号"] == "折让"
+    df_zhe = df[mask_zhe].copy()
+    df = df[~mask_zhe]
+
     # 读取CRM外挂表，拆分"关联的厂商PO号"中用";"隔开的多个PO号
     df_crm = pd.read_excel(crm_file, dtype=str).fillna("")
     df_crm["关联的厂商PO号"] = df_crm["关联的厂商PO号"].str.replace("；", ";")  # 统一中英文分号
@@ -1329,6 +1343,8 @@ def calDataStep2_crm(df, crm_file, matchDict):
 
     df.drop(columns=["项目注释"], errors='ignore', inplace=True)
 
+    df = pd.concat([df, df_zhe], ignore_index=True)
+
     # 清理内存
     gc.collect()
     return df
@@ -1343,6 +1359,11 @@ def calDataStep3(df: pd.DataFrame, moveFilePath, matchDict):
     :param matchDict: BusinessObjects采购信息字典{批次：[下单合同号, 项目名称, 评审二代]}
     :return: 处理后的df
     """
+
+    mask_zhe = df["下单合同号"] == "折让"
+    df_zhe = df[mask_zhe].copy()
+    df = df[~mask_zhe]
+
     global addDataFrame, recordDict, df_Move
 
     addDataFrame = pd.DataFrame()  # 记录切割后的数据（需要插入到数据集中）、
@@ -1390,6 +1411,8 @@ def calDataStep3(df: pd.DataFrame, moveFilePath, matchDict):
     # # 判断是否有数据未匹配到
     # flag = df.query("下单合同号 == ''").empty
 
+    df = pd.concat([df, df_zhe], ignore_index=True)
+
     # 清理内存
     gc.collect()
 
@@ -1403,6 +1426,11 @@ def matchExtraData(df: pd.DataFrame, initMatchDf: pd.DataFrame):
     :param initMatchDf:“销售明细补充”外挂表中人工新增的[下单合同号, 项目名称, 评审二代]的数据
     :return: 处理后的df
     """
+
+    mask_zhe = df["下单合同号"] == "折让"
+    df_zhe = df[mask_zhe].copy()
+    df = df[~mask_zhe]
+
     # 将数据集及人工匹配数据的calAmountCol列转为数字类型
     df[calAmountCol] = pd.to_numeric(df[calAmountCol], errors='coerce')
     initMatchDf[calAmountCol] = pd.to_numeric(initMatchDf[calAmountCol], errors='coerce')
@@ -1425,6 +1453,7 @@ def matchExtraData(df: pd.DataFrame, initMatchDf: pd.DataFrame):
                 f"补充表数据为{df_Match_.values.tolist()},匹配到的数据为{df_Match[['销售订单号', '销售订单行项目', calAmountCol]].values.tolist()}\n"
                 f"销售明细表对应数据为{target_df_.values.tolist()}，匹配到的数据为{target_df[['销售订单号', '销售订单行项目', calAmountCol]].values.tolist()}")
         df.loc[(df["销售订单号"] == orderNum) & (df["销售订单行项目"] == oneProject) & (df[calAmountCol] == amount), matchCol] = df_Match[matchCol].values
+    df = pd.concat([df, df_zhe], ignore_index=True)
     return df
 
 
@@ -1766,6 +1795,8 @@ logger = None
 calYearMonth = ""
 
 if __name__ == "__main__":
+    # result = getQryTimeRange(r'D:\xc_files\毛利分析\汇总表', "业绩表", "", 'hfszsm')
+    # print(result)
     # g_dictGlobal = {"销售日报": r"C:\Users\11598\Desktop\测试文件\FY23销售明细(2月)_0205.xlsx",
     #                 "分销销售名单": r"C:\Users\11598\Desktop\测试文件\分销销售名单.xlsx",
     #                 "BO下载路径": r"C:\Users\11598\Desktop\测试文件\BO采购信息表.xls",
