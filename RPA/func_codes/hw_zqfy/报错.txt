@@ -1,0 +1,6 @@
+2026/12/1 15:18:26][ERROR][生成账期费用表.task][77] {
+	"File" : "生成账期费用表.task",
+	"Line" : 63,
+	"Message" : "模块 func.advanceOperateAndCal 调用出错：'文本'",
+	"_InternalState_" : 1
+}
