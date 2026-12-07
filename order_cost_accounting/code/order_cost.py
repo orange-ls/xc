@@ -72,9 +72,9 @@ NO_FEE_REGION = '培训'
 NO_FEE_KEYWORDS = ('考试券', '囤券', '半导体客户培训项目')
 REMARK_NO_FEE = '不计费用'
 REMARK_CHECK = '人工检查'
-# HYX 合同不拆行，改为金额比对
+# HYX 合同只做金额比对、不按付款日期拆行
 HYX_PREFIX = 'HYX'
-TOLERANCE = 1.0        # HYX 开单金额与付款金额的比较容差（元）
+TOLERANCE = 1.0        # 付款金额与开单金额的比较容差（元），1Y/CY/HYX 三种单号通用
 DAYS_BASE = 8         # 发货款免息天数
 CHECK_LIMIT = 5       # |核查-使用激励| 超过该金额需人工检查（元）
 
@@ -83,6 +83,9 @@ DATE_KEYS = {'pay_date', 'invoice_date'}
 MONEY_KEYS = {'cost', 'amount', 'pay_amount', 'pay_amount_ex', 'fee', 'check', 'incentive', 'check_inc'}
 PERCENT_KEYS = {'rate'}
 WIDTHS = {'contract': 26, 'project': 36, 'customer': 32, 'remark': 24}
+# 付款匹配结果列用橙色表头高亮，方便人工从整张表里快速定位
+PAY_HEADER_TITLES = ('付款日期', '付款金额')
+PAY_HEADER_COLOR = 'F8CBAD'
 
 DEFAULT_RATE = 0.0828       # 超贷利率默认值，配置文件缺失或非法时使用
 OUTPUT_NAME = '下单费用.xlsx'
@@ -215,20 +218,35 @@ def find_header(rows, required, label):
     return best_idx, best_hit
 
 
-def build_pay_index(rows, col):
-    # 同一合同号可能有多笔付款（同日多笔或异日多笔），按合同号聚成列表供后续合并/拆行
-    index = {}
+def build_pay_pool(rows, col):
+    # 同一合同号可能有多笔付款（同日多笔或异日多笔），记录带 used 标记供逐行一次性占用
+    pool = {}
     for row in rows:
         contract = text(cell(row, col['合同号']))
         if not contract:
             continue
-        # (付款日期, 付款金额, 华为激励+超聚变激励)
-        index.setdefault(contract, []).append((
-            to_date(cell(row, col['付款时间'])),
-            to_number(cell(row, col['付款金额'])) or 0.0,
-            (to_number(cell(row, col['华为激励'])) or 0.0) + (to_number(cell(row, col['超聚变激励'])) or 0.0),
-        ))
-    return index
+        pool.setdefault(contract, []).append({
+            'date': to_date(cell(row, col['付款时间'])),
+            'amount': to_number(cell(row, col['付款金额'])) or 0.0,
+            'incentive': (to_number(cell(row, col['华为激励'])) or 0.0)
+                         + (to_number(cell(row, col['超聚变激励'])) or 0.0),
+            'used': False,
+        })
+    return pool
+
+
+def free_pays(pool, contract):
+    return [p for p in pool.get(contract, []) if not p['used']]
+
+
+def take_pays(pays):
+    # 一笔付款只能分配给一行，否则同合同号的多个账面毛利行会重复计入
+    for p in pays:
+        p['used'] = True
+
+
+def amount_match(amount, target):
+    return amount is not None and target is not None and abs(amount - target) <= TOLERANCE
 
 
 def build_acc_index(rows, col):
@@ -269,50 +287,57 @@ def copy_row(row):
 
 
 def apply_pays(row, pays):
-    # 多笔付款合并规则：金额、激励求和，付款日期取最早
-    row['pay_amount'] = sum(p[1] for p in pays)
-    row['incentive'] = sum(p[2] for p in pays)
-    dates = [p[0] for p in pays if p[0] is not None]
+    # 合并语义：金额、激励求和，付款日期取最早；拆行场景由 split_by_pay_date 覆盖日期
+    row['pay_amount'] = sum(p['amount'] for p in pays)
+    row['incentive'] = sum(p['incentive'] for p in pays)
+    dates = [p['date'] for p in pays if p['date'] is not None]
     row['pay_date'] = min(dates) if dates else None
 
 
-def match_hyx(base, pays, stats):
-    # HYX：开单金额依次与 单条金额→同日合计→全部合计 比较，均不符则填开单金额并人工检查；不拆行
-    if not pays:
-        stats.count['no_pay'] += 1
-        return [base]
-    row = copy_row(base)
+def group_by_day(pays):
     by_day = collections.defaultdict(list)
     for p in pays:
-        by_day[p[0]].append(p)
-    candidates = [(p[1], [p]) for p in pays]
-    candidates += [(sum(p[1] for p in g), g) for g in by_day.values() if len(g) > 1]
-    candidates.append((sum(p[1] for p in pays), pays))
-    for amount, group in candidates:
-        if abs(amount - base['amount']) <= TOLERANCE:
-            apply_pays(row, group)
-            return [row]
-    apply_pays(row, pays)
-    row['pay_amount'] = base['amount']
-    row['remarks'].append(REMARK_CHECK)
-    stats.count['hyx_mismatch'] += 1
-    return [row]
+        by_day[p['date']].append(p)
+    return by_day
 
 
-def split_by_pay_date(base, pay_index, stats):
-    # 先按"合同号 → 付款日期"分组，同一天的多笔付款只有一组时才合并
-    per = {c: collections.defaultdict(list) for c in base['contracts'] if c in pay_index}
-    for c in per:
-        for p in pay_index[c]:
-            per[c][p[0]].append(p)
-    if not per:
-        stats.count['no_pay'] += 1
-        return [base]   # 付款表未匹配，付款相关列留空
+def day_candidates(pays):
+    # 候选顺序与文档逐级比对一致：单条 → 同日合计 → 全部合计
+    candidates = [[p] for p in pays]
+    for group in group_by_day(pays).values():
+        if len(group) > 1:
+            candidates.append(group)
+    if len(pays) > 1:
+        candidates.append(list(pays))
+    return candidates
+
+
+def pick_group(pays, amount):
+    for group in day_candidates(pays):
+        if amount_match(sum(p['amount'] for p in group), amount):
+            return group
+    return None
+
+
+def merge_rows(rows):
+    # 描述字段取首行（同合同号同税率一般是同一项目），金额求和保住账面合计
+    merged = copy_row(rows[0])
+    merged['cost'] = sum(r['cost'] for r in rows)
+    merged['amount'] = merged['cost'] * (1 + merged['tax'])
+    merged['remarks'] = [m for r in rows for m in r['remarks']]
+    # 组内任一行成本≤0 时保留不计费用口径，避免合并后成本转正把标记吃掉
+    if any((r['cost'] or 0) <= 0 for r in rows):
+        merged['merge_no_fee'] = True
+    return merged
+
+
+def split_by_pay_date(base, per, stats):
+    # per 为 {合同号: {付款日期: [付款记录]}}；仅当付款日期不同且合计吻合时才拆行
     dates = sorted({d for g in per.values() for d in g if d is not None})
     if len(dates) <= 1:
-        # 付款日期一致（或有多个合同号但同日付款），合并成一行
-        apply_pays(base, [p for g in per.values() for ps in g.values() for p in ps])
-        return [base]
+        row = copy_row(base)
+        apply_pays(row, [p for g in per.values() for ps in g.values() for p in ps])
+        return [row]
 
     # 付款日期不同：最早日期留在原行，其余日期各拆一行；无法解析付款日期的记录归原行
     first = dates[0]
@@ -332,8 +357,8 @@ def split_by_pay_date(base, pay_index, stats):
         new = copy_row(base)
         new['contracts'] = [c for c in base['contracts'] if c in per and d in per[c]]
         new['contract'] = ','.join(new['contracts'])
-        new['amount'] = sum(p[1] for p in pays)                     # 拆分行开单金额取该日付款金额
-        new['cost'] = with_tax(new['amount'], base['tax'])          # 成本按含税金额反算
+        new['amount'] = sum(p['amount'] for p in pays)                # 拆分行开单金额取该日付款金额
+        new['cost'] = with_tax(new['amount'], base['tax'])            # 成本按含税金额反算
         apply_pays(new, pays)
         new['pay_date'] = d
         new_rows.append(new)
@@ -344,6 +369,103 @@ def split_by_pay_date(base, pay_index, stats):
         orig['remarks'].append(REMARK_CHECK)
     stats.count['split'] += len(new_rows)
     return [orig] + new_rows
+
+
+def match_single(base, pays, allow_split, stats):
+    # 单行匹配：单条金额一致直接取，同一日合计一致合并，全部合计一致才按日期拆行，其余人工检查
+    if not pays:
+        stats.count['no_pay'] += 1
+        row = copy_row(base)
+        row['remarks'].append(REMARK_CHECK)   # 付款表匹配不到也必须留痕，不能静默留空
+        return [row]
+    group = pick_group(pays, base['amount'])
+    if group is None:
+        # 金额对不上任何组合：合并全部付款并交人工检查，不拆行
+        row = copy_row(base)
+        apply_pays(row, pays)
+        take_pays(pays)
+        row['remarks'].append(REMARK_CHECK)
+        stats.count['pay_mismatch'] += 1
+        return [row]
+    take_pays(group)
+    if len(group) > 1 and allow_split and len({p['date'] for p in group if p['date'] is not None}) > 1:
+        return split_by_pay_date(base, {c: group_by_day(group) for c in base['contracts']}, stats)
+    row = copy_row(base)
+    apply_pays(row, group)
+    return [row]
+
+
+def match_group(rows, pays, allow_split, stats):
+    # 同一合同号同税率的多行：先逐行一对一占用付款，剩余行能凑成整笔就合并，仍对不上则合并后人工检查
+    blocks = {}
+    pending = list(range(len(rows)))
+
+    for i in list(pending):
+        hits = [p for p in pays if not p['used'] and amount_match(p['amount'], rows[i]['amount'])]
+        if not hits:
+            continue
+        hits.sort(key=lambda p: (p['date'] is None, p['date'] or datetime.date.min))
+        if len(hits) > 1:
+            stats.count['ambiguous'] += 1   # 金额相同多笔付款，取最早一天并提示人工复核
+        pick = hits[0]
+        take_pays([pick])
+        out = copy_row(rows[i])
+        apply_pays(out, [pick])
+        blocks[i] = [out]
+        pending.remove(i)
+
+    if pending:
+        rest_pays = [p for p in pays if not p['used']]
+        rest_amount = sum(rows[i]['amount'] for i in pending)
+        group = pick_group(rest_pays, rest_amount) if rest_pays else None
+        if group is not None:
+            merged = merge_rows([rows[i] for i in pending])
+            apply_pays(merged, group)
+            take_pays(group)
+            blocks[pending[0]] = [merged]
+            stats.count['merged'] += 1
+            stats.count['merged_saved'] += len(pending) - 1
+        elif len(pending) == 1:
+            blocks[pending[0]] = match_single(rows[pending[0]], rest_pays, allow_split, stats)
+        else:
+            merged = merge_rows([rows[i] for i in pending])
+            if rest_pays:
+                apply_pays(merged, rest_pays)
+                take_pays(rest_pays)
+            else:
+                stats.count['no_pay'] += 1
+            merged['remarks'].append(REMARK_CHECK)
+            blocks[pending[0]] = [merged]
+            stats.count['merged'] += 1
+            stats.count['merged_saved'] += len(pending) - 1
+    return [(i, blocks[i]) for i in sorted(blocks)]
+
+
+def row_level_match(base, pay_pool, stats):
+    # 一行含多个合同号：逐个合同号取付款，日期一致则合并相加，日期不同且合计吻合才拆行
+    per = {}
+    for c in base['contracts']:
+        pays = free_pays(pay_pool, c)
+        if pays:
+            per[c] = group_by_day(pays)
+    if not per:
+        stats.count['no_pay'] += 1
+        row = copy_row(base)
+        row['remarks'].append(REMARK_CHECK)
+        return [row]
+    all_pays = [p for g in per.values() for ps in g.values() for p in ps]
+    dates = sorted({d for g in per.values() for d in g if d is not None})
+    if len(dates) > 1 and amount_match(sum(p['amount'] for p in all_pays), base['amount']):
+        rows = split_by_pay_date(base, per, stats)
+        take_pays(all_pays)
+        return rows
+    row = copy_row(base)
+    apply_pays(row, all_pays)
+    take_pays(all_pays)
+    if len(dates) > 1:
+        row['remarks'].append(REMARK_CHECK)   # 日期不同但合计对不上，拆行也无从还原成本
+        stats.count['pay_mismatch'] += 1
+    return [row]
 
 
 def fill_derived(row, acc_index, rate, stats):
@@ -370,8 +492,8 @@ def fill_derived(row, acc_index, rate, stats):
         # 扣款期间跟随开单日期所在季度/月份，而非核算当前日期
         row['deduct_period'] = f'{invoice.year}Q{(invoice.month - 1) // 3 + 1}'
         row['deduct_month'] = f'{invoice.month}月'
-    # 不计费用：累计表已算过 / 开单成本≤0 / 培训区域的囤券类项目，满足其一
-    no_fee = (counted or (row['cost'] or 0) <= 0
+    # 不计费用：累计表已算过 / 开单成本≤0 / 合并前有成本≤0 的行 / 培训区域的囤券类项目，满足其一
+    no_fee = (counted or (row['cost'] or 0) <= 0 or row.get('merge_no_fee')
               or (row['region'] == NO_FEE_REGION and any(k in row['project'] for k in NO_FEE_KEYWORDS)))
     remarks = row['remarks']
     check_inc = row.get('check_inc')
@@ -388,8 +510,8 @@ def fill_derived(row, acc_index, rate, stats):
     return row
 
 
-def build_output_rows(gm_rows, col, pay_index, acc_index, rate, stats):
-    outputs = []
+def build_output_rows(gm_rows, col, pay_pool, acc_index, rate, stats):
+    bases = []
     for row in gm_rows:
         contract = text(cell(row, col['下单合同号']))
         if not contract:
@@ -403,14 +525,32 @@ def build_output_rows(gm_rows, col, pay_index, acc_index, rate, stats):
         if '预提' in text(cell(row, col['备注'])):
             stats.count['excluded_yuti'] += 1
             continue
-        base = make_base(row, col, contract)
-        # HYX 合同走金额比对、不拆行；其余按付款日期合并/拆行
-        if len(base['contracts']) == 1 and base['contracts'][0].startswith(HYX_PREFIX):
-            matched = match_hyx(base, pay_index.get(base['contracts'][0]), stats)
-        else:
-            matched = split_by_pay_date(base, pay_index, stats)
-        outputs.extend(fill_derived(r, acc_index, rate, stats) for r in matched)
-    return outputs
+        bases.append(make_base(row, col, contract))
+
+    # 单合同号行按 (合同号, 税率) 归组才能跨行合并；多合同号行用 None 归组、不参与合并
+    groups = collections.OrderedDict()
+    for pos, base in enumerate(bases):
+        key = (base['contracts'][0], base['tax']) if len(base['contracts']) == 1 else None
+        groups.setdefault(key, []).append(pos)
+
+    outputs = []
+    for key, positions in groups.items():
+        rows = [bases[p] for p in positions]
+        if key is None:
+            for pos, base in zip(positions, rows):
+                outputs.extend((pos, r) for r in row_level_match(base, pay_pool, stats))
+            continue
+        # HYX 只做金额比对、不拆行；其余单号可拆行
+        pays = free_pays(pay_pool, key[0])
+        allow_split = not key[0].startswith(HYX_PREFIX)
+        if len(rows) == 1:
+            outputs.extend((positions[0], r) for r in match_single(rows[0], pays, allow_split, stats))
+            continue
+        for offset, matched in match_group(rows, pays, allow_split, stats):
+            outputs.extend((positions[offset], r) for r in matched)
+    # 合并会让行数减少，按行在账面毛利中的原始位置恢复顺序
+    outputs.sort(key=lambda item: item[0])
+    return [fill_derived(row, acc_index, rate, stats) for _, row in outputs]
 
 
 def write_result(rows, path):
@@ -420,10 +560,12 @@ def write_result(rows, path):
     ws.title = '下单费用'
     header_font = Font(bold=True, name='微软雅黑', size=10)
     header_fill = PatternFill(start_color='D9E1F2', fill_type='solid')
+    pay_header_fill = PatternFill(start_color=PAY_HEADER_COLOR, fill_type='solid')
     body_font = Font(name='微软雅黑', size=10)
     for c, (title, _) in enumerate(COLUMNS, start=1):
         h = ws.cell(row=1, column=c, value=title)
-        h.font, h.fill = header_font, header_fill
+        h.font = header_font
+        h.fill = pay_header_fill if title in PAY_HEADER_TITLES else header_fill
         h.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
         ws.column_dimensions[get_column_letter(c)].width = WIDTHS.get(COLUMNS[c - 1][1], 14)
     for r, row in enumerate(rows, start=2):
@@ -464,20 +606,21 @@ def compute(paths, output, rate, log, progress):
     log(f'账面毛利 {len(gm_rows) - gm_idx - 1} 行，付款信息 {len(pay_rows) - pay_idx - 1} 行，'
         f'累计下单费用 {len(acc_rows) - acc_idx - 1} 行')
     progress(40)
-    pay_index = build_pay_index(pay_rows[pay_idx + 1:], pay_col)
+    pay_pool = build_pay_pool(pay_rows[pay_idx + 1:], pay_col)
     acc_index = build_acc_index(acc_rows[acc_idx + 1:], acc_col)
     stats = Stats()
-    rows = build_output_rows(gm_rows[gm_idx + 1:], gm_col, pay_index, acc_index, rate, stats)
+    rows = build_output_rows(gm_rows[gm_idx + 1:], gm_col, pay_pool, acc_index, rate, stats)
     progress(80)
     write_result(rows, output)
     progress(100)
 
     c = stats.count
-    # 参与核算行数 = 结果行数 - 拆出的新行，避免把拆行算成新增数据
+    # 参与核算行数 = 结果行数 - 拆出的新行 + 合并减少的行，避免把拆行/合并算成数据增减
     log(f'账面毛利剔除：外购/价外费用/暂未下单 {c["excluded"]} 行，预提 {c["excluded_yuti"]} 行，'
-        f'无合同号 {c["no_contract"]} 行；参与核算 {len(rows) - c["split"]} 行，按付款日期拆行 {c["split"]} 行，'
-        f'结果共 {len(rows)} 行')
-    log(f'付款信息未匹配 {c["no_pay"]} 行；HYX 金额不一致 {c["hyx_mismatch"]} 行')
+        f'无合同号 {c["no_contract"]} 行；参与核算 {len(rows) - c["split"] + c["merged_saved"]} 行，'
+        f'按付款日期拆行 {c["split"]} 行，合并 {c["merged"]} 组（减少 {c["merged_saved"]} 行），结果共 {len(rows)} 行')
+    log(f'付款信息未匹配 {c["no_pay"]} 行；付款金额与开单金额不符 {c["pay_mismatch"]} 行；'
+        f'同额多笔付款歧义 {c["ambiguous"]} 行')
     log(f'不计费用 {c["no_fee"]} 行（其中累计表已算过 {c["counted"]} 行）；人工检查 {c["manual"]} 行')
     log(f'结果文件：{os.path.abspath(output)}')
 
@@ -545,8 +688,9 @@ class App:
         self._append_log('使用说明：\n'
                  '  1. 分别选择 账面毛利、付款信息、累计下单费用 三个 xlsx 文件\n'
                  '  2. 按需调整超贷利率与结果文件保存路径（默认与账面毛利同目录），点击"核算"\n'
-                 '  3. 规则：付款日期不同按日期拆行（最早日期留原行）；HYX 合同金额不一致、'
-                 '|核查-使用激励|>5 标"人工检查"；\n'
+                 '  3. 规则：付款单条金额与开单金额差≤1 元直接取该条；付款日期不同且金额合计吻合才拆行；\n'
+                 '     同合同号同税率的账面毛利多行合计能凑成整笔付款时合并成一行；\n'
+                 '     合计对不上或匹配不到付款标"人工检查"；|核查-使用激励|>5 也标"人工检查"；\n'
                  '     累计表已算过 / 开单成本≤0 / 培训区域囤券类项目 标"不计费用"')
 
     def browse(self, label):
