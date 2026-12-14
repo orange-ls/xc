@@ -189,6 +189,9 @@ def process_crm_data(main_path, dl_path, fail_result_path):
                 header_arr.append("二级经销商_y")
             elif col == "二级经销商_x":
                 header_arr.append("二级经销商_x")
+            elif col in ("预计到货日期", "预计到货日期_x"):
+                # 结果表不再回写预计到货日期：模板已删该列，华为侧同名列须剔除防错位
+                continue
             elif "_x" in col:          # 注意：二级经销商_x 已被上一分支处理，不会进入这里
                 new_col = col.replace("_x", "_y")
                 header_arr.append(new_col)
