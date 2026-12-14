@@ -76,7 +76,7 @@ REMARK_CHECK = '人工检查'
 HYX_PREFIX = 'HYX'
 TOLERANCE = 1.0        # “付款金额+激励金额”与开单金额的比较容差（元），1Y/CY/HYX 三种单号通用
 DAYS_BASE = 8         # 发货款免息天数
-CHECK_LIMIT = 5       # |核查-使用激励| 超过该金额需人工检查（元）
+CHECK_LIMIT = 5       # 与开单金额差额超过该金额才标“人工检查”（元）：核查-使用激励、匹配结果与开单金额之差
 
 # 写结果时的单元格格式：日期、金额、百分比，其余保持常规
 DATE_KEYS = {'pay_date', 'invoice_date'}
@@ -254,6 +254,11 @@ def pay_value(p):
     return p['amount'] + p['incentive']
 
 
+def pays_need_check(amount, pays):
+    # 匹配结果与开单金额差额≤CHECK_LIMIT 元视为可接受，不标人工检查
+    return abs(amount - sum(pay_value(p) for p in pays)) > CHECK_LIMIT
+
+
 def build_acc_index(rows, col):
     # 累计表已算过的索引集合，结果表据此标"不计费用"
     return {text(cell(r, col['索引1'])) for r in rows if cell(r, col['索引1']) is not None}
@@ -410,11 +415,12 @@ def match_single(base, pays, allow_split, stats):
         return [row]
     group = pick_group(pays, base['amount'])
     if group is None:
-        # 金额对不上任何组合：合并全部付款并交人工检查，不拆行
+        # 金额对不上任何组合：合并全部付款，差额超过阈值才交人工检查，不拆行
         row = copy_row(base)
         apply_pays(row, pays)
         take_pays(pays)
-        row['remarks'].append(REMARK_CHECK)
+        if pays_need_check(base['amount'], pays):
+            row['remarks'].append(REMARK_CHECK)
         stats.count['pay_mismatch'] += 1
         return [row]
     take_pays(group)
@@ -459,9 +465,11 @@ def match_group(rows, pays, allow_split, stats):
             if rest_pays:
                 apply_pays(merged, rest_pays)
                 take_pays(rest_pays)
+                if pays_need_check(merged['amount'], rest_pays):
+                    merged['remarks'].append(REMARK_CHECK)   # 差额≤5 元不标人工检查
             else:
                 stats.count['no_pay'] += 1
-            merged['remarks'].append(REMARK_CHECK)
+                merged['remarks'].append(REMARK_CHECK)   # 没有匹配结果，仍需留痕
             blocks[pending[0]] = [merged]
             stats.count['merged'] += 1
             stats.count['merged_saved'] += len(pending) - 1
@@ -490,7 +498,9 @@ def row_level_match(base, pay_pool, stats):
     apply_pays(row, all_pays)
     take_pays(all_pays)
     if len(dates) > 1:
-        row['remarks'].append(REMARK_CHECK)   # 日期不同但合计对不上，拆行也无从还原成本
+        # 日期不同但合计对不上，拆行也无从还原成本；差额≤5 元不标人工检查
+        if pays_need_check(base['amount'], all_pays):
+            row['remarks'].append(REMARK_CHECK)
         stats.count['pay_mismatch'] += 1
     return [row]
 
@@ -525,12 +535,13 @@ def fill_derived(row, acc_index, rate, stats):
     remarks = row['remarks']
     check_inc = row.get('check_inc')
     if no_fee:
-        remarks = [REMARK_NO_FEE] + remarks
+        # 不计费用优先，不再叠加人工检查等其他备注
+        remarks = [REMARK_NO_FEE]
         stats.count['no_fee'] += 1
         if counted:
             stats.count['counted'] += 1
     elif isinstance(check_inc, float) and abs(check_inc) > CHECK_LIMIT:
-        remarks.append(REMARK_CHECK)   # 已标不计费用的行不再追加人工检查
+        remarks.append(REMARK_CHECK)
     if REMARK_CHECK in remarks:
         stats.count['manual'] += 1
     row['remark'] = '；'.join(dict.fromkeys(remarks))   # 多个备注去重后用分号连接
@@ -718,7 +729,7 @@ class App:
                  '  2. 按需调整超贷利率与结果文件保存路径（默认与账面毛利同目录），点击"核算"\n'
                  '  3. 规则：付款金额+激励金额与开单金额差≤1 元直接取该条（两列分别填实际值）；付款日期不同且金额合计吻合才拆行；\n'
                  '     同合同号同税率的账面毛利多行合计能凑成整笔付款时按各行开单金额占比分摊付款；\n'
-                 '     合计对不上或匹配不到付款标"人工检查"；|核查-使用激励|>5 也标"人工检查"；\n'
+                 '     合计对不上或匹配不到付款标"人工检查"（差额≤5 元不标）；|核查-使用激励|>5 也标"人工检查"；\n'
                  '     累计表已算过 / 开单成本≤0 / 培训区域囤券类项目 标"不计费用"')
 
     def browse(self, label):
