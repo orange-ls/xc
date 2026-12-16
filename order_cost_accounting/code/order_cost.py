@@ -329,18 +329,6 @@ def pick_group(pays, amount):
     return None
 
 
-def merge_rows(rows):
-    # 描述字段取首行（同合同号同税率一般是同一项目），金额求和保住账面合计
-    merged = copy_row(rows[0])
-    merged['cost'] = sum(r['cost'] for r in rows)
-    merged['amount'] = merged['cost'] * (1 + merged['tax'])
-    merged['remarks'] = [m for r in rows for m in r['remarks']]
-    # 组内任一行成本≤0 时保留不计费用口径，避免合并后成本转正把标记吃掉
-    if any((r['cost'] or 0) <= 0 for r in rows):
-        merged['merge_no_fee'] = True
-    return merged
-
-
 def apportion_pays(rows, pays, stats):
     # 合计吻合的付款不再整行合并：金额按各行开单金额占比分摊，日期统一取组内最早，激励只给首行
     pay_total = sum(p['amount'] for p in pays)
@@ -431,8 +419,24 @@ def match_single(base, pays, allow_split, stats):
     return [row]
 
 
+def nearest_assignments(rows, pending, pays):
+    # 就近配对：按“行开单金额与组合付款合计差额”升序，差额相同优先笔数少的组合；同一笔付款只能落在同一行
+    pairs = []
+    for i in pending:
+        for group in day_candidates(pays):
+            pairs.append((abs(sum(pay_value(p) for p in group) - rows[i]['amount']), len(group), i, group))
+    pairs.sort(key=lambda item: (item[0], item[1]))
+    assigned, used = {}, set()
+    for diff, _, i, group in pairs:
+        if i in assigned or any(id(p) in used for p in group):
+            continue
+        assigned[i] = (group, diff)
+        used.update(id(p) for p in group)
+    return assigned
+
+
 def match_group(rows, pays, allow_split, stats):
-    # 同一合同号同税率的多行：先逐行一对一占用付款，剩余行合计能凑成整笔付款就按开单金额占比分摊，仍对不上则合并后人工检查
+    # 同一合同号同税率的多行：先逐行一对一占用付款，剩余行按差额就近逐行填充；账面毛利有几行结果就出几行，不再合并
     blocks = {}
     pending = list(range(len(rows)))
 
@@ -452,27 +456,43 @@ def match_group(rows, pays, allow_split, stats):
 
     if pending:
         rest_pays = [p for p in pays if not p['used']]
-        rest_amount = sum(rows[i]['amount'] for i in pending)
-        group = pick_group(rest_pays, rest_amount) if rest_pays else None
-        if group is not None:
-            take_pays(group)
-            for i, row in zip(pending, apportion_pays([rows[i] for i in pending], group, stats)):
-                blocks[i] = [row]
+        if not rest_pays:
+            # 组内已无可用付款：仅剩一行时仍走单行匹配（可能按日期拆行），多行则逐行留空并留痕
+            if len(pending) == 1:
+                blocks[pending[0]] = match_single(rows[pending[0]], [], allow_split, stats)
+            else:
+                for i in pending:
+                    row = copy_row(rows[i])
+                    row['remarks'].append(REMARK_CHECK)
+                    blocks[i] = [row]
+                stats.count['no_pay'] += len(pending)
         elif len(pending) == 1:
             blocks[pending[0]] = match_single(rows[pending[0]], rest_pays, allow_split, stats)
         else:
-            merged = merge_rows([rows[i] for i in pending])
-            if rest_pays:
-                apply_pays(merged, rest_pays)
-                take_pays(rest_pays)
-                if pays_need_check(merged['amount'], rest_pays):
-                    merged['remarks'].append(REMARK_CHECK)   # 差额≤5 元不标人工检查
+            rest_amount = sum(rows[i]['amount'] for i in pending)
+            group = pick_group(rest_pays, rest_amount)
+            if group is not None:
+                # 剩余行合计严格吻合整笔付款：按开单金额占比分摊，不合并
+                take_pays(group)
+                for i, row in zip(pending, apportion_pays([rows[i] for i in pending], group, stats)):
+                    blocks[i] = [row]
             else:
-                stats.count['no_pay'] += 1
-                merged['remarks'].append(REMARK_CHECK)   # 没有匹配结果，仍需留痕
-            blocks[pending[0]] = [merged]
-            stats.count['merged'] += 1
-            stats.count['merged_saved'] += len(pending) - 1
+                # 合计对不上：逐行按差额就近分配，差额>5 元的行标人工检查，未分到付款的行留空并标人工检查
+                assigned = nearest_assignments(rows, pending, rest_pays)
+                for i in pending:
+                    row = copy_row(rows[i])
+                    if i in assigned:
+                        group, diff = assigned[i]
+                        apply_pays(row, group)
+                        take_pays(group)
+                        stats.count['assigned'] += 1
+                        if diff > CHECK_LIMIT:
+                            row['remarks'].append(REMARK_CHECK)   # 差额≤5 元视为凑上，不标人工检查
+                    else:
+                        stats.count['no_pay'] += 1
+                        row['remarks'].append(REMARK_CHECK)
+                    blocks[i] = [row]
+                stats.count['pay_unused'] += len([p for p in rest_pays if not p['used']])
     return [(i, blocks[i]) for i in sorted(blocks)]
 
 
@@ -529,8 +549,8 @@ def fill_derived(row, acc_index, rate, stats):
         # 扣款期间跟随开单日期所在季度/月份，而非核算当前日期
         row['deduct_period'] = f'{invoice.year}Q{(invoice.month - 1) // 3 + 1}'
         row['deduct_month'] = f'{invoice.month}月'
-    # 不计费用：累计表已算过 / 开单成本≤0 / 合并前有成本≤0 的行 / 培训区域的囤券类项目，满足其一
-    no_fee = (counted or (row['cost'] or 0) <= 0 or row.get('merge_no_fee')
+    # 不计费用：累计表已算过 / 开单成本≤0 / 培训区域的囤券类项目，满足其一
+    no_fee = (counted or (row['cost'] or 0) <= 0
               or (row['region'] == NO_FEE_REGION and any(k in row['project'] for k in NO_FEE_KEYWORDS)))
     remarks = row['remarks']
     check_inc = row.get('check_inc')
@@ -653,13 +673,12 @@ def compute(paths, output, rate, log, progress):
     progress(100)
 
     c = stats.count
-    # 参与核算行数 = 结果行数 - 拆出的新行 + 合并减少的行，避免把拆行/合并算成数据增减
     log(f'账面毛利剔除：外购/价外费用/暂未下单 {c["excluded"]} 行，预提 {c["excluded_yuti"]} 行，'
-        f'无合同号 {c["no_contract"]} 行；参与核算 {len(rows) - c["split"] + c["merged_saved"]} 行，'
+        f'无合同号 {c["no_contract"]} 行；参与核算 {len(rows) - c["split"]} 行，'
         f'按付款日期拆行 {c["split"]} 行，按开单金额分摊付款 {c["apportion"]} 组，'
-        f'合并 {c["merged"]} 组（减少 {c["merged_saved"]} 行），结果共 {len(rows)} 行')
-    log(f'付款信息未匹配 {c["no_pay"]} 行；付款金额与开单金额不符 {c["pay_mismatch"]} 行；'
-        f'同额多笔付款歧义 {c["ambiguous"]} 行')
+        f'按差额就近分配付款 {c["assigned"]} 行（未分到付款 {c["no_pay"]} 行），结果共 {len(rows)} 行')
+    log(f'付款金额与开单金额不符 {c["pay_mismatch"]} 行；同额多笔付款歧义 {c["ambiguous"]} 行；'
+        f'剩余未分配付款 {c["pay_unused"]} 笔')
     log(f'不计费用 {c["no_fee"]} 行（其中累计表已算过 {c["counted"]} 行）；人工检查 {c["manual"]} 行')
     log(f'结果文件：{os.path.abspath(output)}')
 
@@ -728,8 +747,9 @@ class App:
                  '  1. 分别选择 账面毛利、付款信息、累计下单费用 三个 xlsx 文件\n'
                  '  2. 按需调整超贷利率与结果文件保存路径（默认与账面毛利同目录），点击"核算"\n'
                  '  3. 规则：付款金额+激励金额与开单金额差≤1 元直接取该条（两列分别填实际值）；付款日期不同且金额合计吻合才拆行；\n'
-                 '     同合同号同税率的账面毛利多行合计能凑成整笔付款时按各行开单金额占比分摊付款；\n'
-                 '     合计对不上或匹配不到付款标"人工检查"（差额≤5 元不标）；|核查-使用激励|>5 也标"人工检查"；\n'
+                 '     同合同号同税率的账面毛利多行合计严格吻合整笔付款时按各行开单金额占比分摊付款；\n'
+                 '     合计对不上时不合并多行，逐行按差额就近填付款（差额≤5 元不标），凑不上的行留空并标"人工检查"；\n'
+                 '     |核查-使用激励|>5 也标"人工检查"；\n'
                  '     累计表已算过 / 开单成本≤0 / 培训区域囤券类项目 标"不计费用"')
 
     def browse(self, label):
