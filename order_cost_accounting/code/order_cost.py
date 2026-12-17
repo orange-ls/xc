@@ -72,9 +72,7 @@ NO_FEE_REGION = '培训'
 NO_FEE_KEYWORDS = ('考试券', '囤券', '半导体客户培训项目')
 REMARK_NO_FEE = '不计费用'
 REMARK_CHECK = '人工检查'
-# HYX 合同只做金额比对、不按付款日期拆行
-HYX_PREFIX = 'HYX'
-TOLERANCE = 1.0        # “付款金额+激励金额”与开单金额的比较容差（元），1Y/CY/HYX 三种单号通用
+TOLERANCE = 1.0        # “付款金额+激励金额”与开单金额的比较容差（元），各单号通用
 DAYS_BASE = 8         # 发货款免息天数
 CHECK_LIMIT = 5       # 与开单金额差额超过该金额才标“人工检查”（元）：核查-使用激励、匹配结果与开单金额之差
 
@@ -394,7 +392,7 @@ def split_by_pay_date(base, per, stats):
     return [orig] + new_rows
 
 
-def match_single(base, pays, allow_split, stats):
+def match_single(base, pays, stats):
     # 单行匹配：金额按付款+激励口径比对，单条一致直接取，同一日合计一致合并，全部合计一致才按日期拆行，其余人工检查
     if not pays:
         stats.count['no_pay'] += 1
@@ -412,7 +410,7 @@ def match_single(base, pays, allow_split, stats):
         stats.count['pay_mismatch'] += 1
         return [row]
     take_pays(group)
-    if len(group) > 1 and allow_split and len({p['date'] for p in group if p['date'] is not None}) > 1:
+    if len(group) > 1 and len({p['date'] for p in group if p['date'] is not None}) > 1:
         return split_by_pay_date(base, {c: group_by_day(group) for c in base['contracts']}, stats)
     row = copy_row(base)
     apply_pays(row, group)
@@ -435,7 +433,7 @@ def nearest_assignments(rows, pending, pays):
     return assigned
 
 
-def match_group(rows, pays, allow_split, stats):
+def match_group(rows, pays, stats):
     # 同一合同号同税率的多行：先逐行一对一占用付款，剩余行按差额就近逐行填充；账面毛利有几行结果就出几行，不再合并
     blocks = {}
     pending = list(range(len(rows)))
@@ -459,7 +457,7 @@ def match_group(rows, pays, allow_split, stats):
         if not rest_pays:
             # 组内已无可用付款：仅剩一行时仍走单行匹配（可能按日期拆行），多行则逐行留空并留痕
             if len(pending) == 1:
-                blocks[pending[0]] = match_single(rows[pending[0]], [], allow_split, stats)
+                blocks[pending[0]] = match_single(rows[pending[0]], [], stats)
             else:
                 for i in pending:
                     row = copy_row(rows[i])
@@ -467,7 +465,7 @@ def match_group(rows, pays, allow_split, stats):
                     blocks[i] = [row]
                 stats.count['no_pay'] += len(pending)
         elif len(pending) == 1:
-            blocks[pending[0]] = match_single(rows[pending[0]], rest_pays, allow_split, stats)
+            blocks[pending[0]] = match_single(rows[pending[0]], rest_pays, stats)
         else:
             rest_amount = sum(rows[i]['amount'] for i in pending)
             group = pick_group(rest_pays, rest_amount)
@@ -598,13 +596,12 @@ def build_output_rows(gm_rows, col, pay_pool, acc_index, rate, stats):
             for pos, base in zip(positions, rows):
                 outputs.extend((pos, r) for r in row_level_match(base, pay_pool, stats))
             continue
-        # HYX 只做金额比对、不拆行；其余单号可拆行
+        # 各单号口径一致，均按付款日期拆行
         pays = free_pays(pay_pool, key[0])
-        allow_split = not key[0].startswith(HYX_PREFIX)
         if len(rows) == 1:
-            outputs.extend((positions[0], r) for r in match_single(rows[0], pays, allow_split, stats))
+            outputs.extend((positions[0], r) for r in match_single(rows[0], pays, stats))
             continue
-        for offset, matched in match_group(rows, pays, allow_split, stats):
+        for offset, matched in match_group(rows, pays, stats):
             outputs.extend((positions[offset], r) for r in matched)
     # 合并会让行数减少，按行在账面毛利中的原始位置恢复顺序
     outputs.sort(key=lambda item: item[0])
