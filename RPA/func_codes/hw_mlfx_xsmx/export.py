@@ -149,6 +149,8 @@ def updateAllFieldFile(addfilePath, finalPath, dateFlag):
 
     # 更新文件名
     fileUser = os.path.basename(finalPath).split("_")[0]
+    if fileUser == "kuntai":
+        fileUser = "kuntai_pm"
     newFileName = f"{fileUser}_订单全字段报表_" + dateFlag.replace("-", "")[:8] + ".xlsx"
     newFilePath = os.path.join(os.path.dirname(finalPath), newFileName)
     os.rename(finalPath, newFilePath)
@@ -206,6 +208,9 @@ def init_PivotData(filepath, costAdjustPath):
                        date_parser=lambda x: myDateParser(x)).fillna("")
     for col in pivotVal + ["实际税率"]:
         df[col] = pd.to_numeric(df[col], errors='coerce')
+    # 兜底：销售明细表缺少“订单类型备注”列时补空列，供后续拼接到“备注”列
+    if "订单类型备注" not in df.columns:
+        df["订单类型备注"] = ""
 
     # 筛选出销售类型不为冲红的数据进行透视(pivotVal列为求和，产品、产品线、市场类型列取第一个值)
     # df = df.query("销售类型 != '冲红'")
@@ -216,8 +221,8 @@ def init_PivotData(filepath, costAdjustPath):
         # " and not (采购类型 == '价外费用' and `采购类型-二级分类` in ['罚息','物流费','诉讼费&律师费'])"  # 剔除价外费用的特定分类
     )
     funDict = {col: "sum" for col in pivotVal}
-    funDict.update({col: "first" for col in ["销售类型", "产品", "产品线", "市场类型"]})
-    df = df.pivot_table(index=pivotIndex, values=pivotVal + ["销售类型", "产品", "产品线", "市场类型"], aggfunc=funDict)
+    funDict.update({col: "first" for col in ["销售类型", "产品", "产品线", "市场类型", "订单类型备注"]})
+    df = df.pivot_table(index=pivotIndex, values=pivotVal + ["销售类型", "产品", "产品线", "市场类型", "订单类型备注"], aggfunc=funDict)
     # 重置索引，将index变为列
     df.reset_index(inplace=True)
 
@@ -228,6 +233,8 @@ def init_PivotData(filepath, costAdjustPath):
         df_add[col] = pd.to_numeric(df_add[col], errors='coerce')
     df = df.append(df_add)
     df.reset_index(drop=True, inplace=True)
+    # “成本调整”外挂表无“订单类型备注”列时，append后为NaN，统一转为空字符串
+    df["订单类型备注"] = df["订单类型备注"].fillna("").astype(str)
 
     # “采购类型”为“折让”，不参与核算；或“采购类型”为“价外费用“，合同号为“罚息”、“物流费“、“诉讼费&律师费”、“价外费用”的数据，不参与核算
     dropIndex = df.loc[
@@ -335,6 +342,20 @@ def matchProject1(series, originalDict, originalDictCJB, hisRecordDict):
             return pd.Series(data=[""] * 3, index=matchCol + ["备注"])
 
 
+# 处理“备注”列：“订单类型备注”为“政企分销”的统一标记为“政企分销订单”，其余保持原“备注”值
+def mergeRemark(series):
+    """
+    :param series: DataFrame行series
+    :return: 返回“备注”：“订单类型备注”为“政企分销”时（无论原备注是城投/合神/北神/空），
+             统一强制标记为“政企分销订单”，不保留账号前缀；其余订单类型不拼接，按原“备注”列值复制
+    """
+    typeRemark = "" if pd.isna(series["订单类型备注"]) else str(series["订单类型备注"]).strip()
+    if typeRemark == "政企分销":
+        return "政企分销订单"
+    remarkText = "" if pd.isna(series["备注"]) else str(series["备注"]).strip()
+    return remarkText
+
+
 # @logfun
 # 计算"运费", "现金返点"并更新记录表
 def calDataStep1(df: pd.DataFrame, allFieldfpList, cjbFp, recordfp, historyRecordfp):
@@ -419,6 +440,8 @@ def calDataStep1(df: pd.DataFrame, allFieldfpList, cjbFp, recordfp, historyRecor
     df[matchCol + ["备注"]] = df.apply(matchProject1,
                                      args=(originalDict, originalDictCJB, hisRecordDict),
                                      axis=1)
+    # 处理“备注”列：“订单类型备注”为“政企分销”的标记为“政企分销订单”，其余保持原“备注”值
+    df["备注"] = df.apply(mergeRemark, axis=1)
 
     # 更新记录
     updateRecordDetail(recordfp, recordDict, recordDictCJB)
@@ -452,8 +475,8 @@ def calDataStep2(df):
     # 向df写入"实际总成本"、"实际毛利"、"实际毛利率"的公式
     for idx in df.index:
         row = idx + 2
-        # 备注“城投”的数据，"实际总成本"公式与普通情况不同
-        if df.loc[idx, "备注"] == "城投":
+        # 备注以“城投”开头，或“下单合同号”属于城投账号（“订单类型备注”为“政企分销”时备注被统一标记为“政企分销订单”，城投标识丢失，需按合同号兜底），“实际总成本”公式与普通情况不同
+        if str(df.loc[idx, "备注"]).startswith("城投") or df.loc[idx, "下单合同号"] in ctOrderList:
             df.loc[idx, "实际总成本"] = f"={letter2}{row}/1.016+{letter3}{row}+{letter4}{row}"
         else:
             df.loc[idx, "实际总成本"] = f"={letter2}{row}+{letter3}{row}+{letter4}{row}"
@@ -557,6 +580,7 @@ outCol：毛利分析结果表标题列表
 matchFlag：用于防止df.apply对第一条数据重复操作
 logger：用于打印日志
 calYearMonth：操作的年月 yyyymm
+ctOrderList：‘城投’账号‘订单全字段报表’中的“华为合同号”列表（calDataStep1中赋值，此处为默认空列表）
 """
 dateColList = ["出具发票日", "预计还款日"]
 pivotIndex = ["出具发票日", "销售员", "销售员编码", "事业部", "区域", "平台", "客户名称", "下单合同号", "项目名称", "是否直发", "实际税率", "采购类型"]
@@ -573,6 +597,7 @@ outCol = colType1 + colType2 + colType3 + colType4
 matchFlag = False
 logger = None
 calYearMonth = ""
+ctOrderList = []
 
 if __name__ == "__main__":
     g_dictGlobal = {"销售日报": r"E:\Uibot项目文件\result\2022年\7月\1日\FY22销售明细(7月)_0731.xlsx",

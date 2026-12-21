@@ -7,6 +7,7 @@ import glob
 import logging.config
 import os
 import re
+import shutil
 from copy import deepcopy
 from datetime import datetime, timedelta
 from functools import wraps
@@ -202,7 +203,7 @@ def getQryTimeRange(saveDir, keyWord, timeFmtStr, user=""):
         else:
             lastFlag = False
         startDate = startDate.strftime(timeFmtStr)
-        endDate = endDate.strftime(timeFmtStr)
+        endDate = nowday.strftime(timeFmtStr)
         # yearRange：下载数据的年份跨度，用于替换汇总表该年份数据
         yearRange = list(pd.period_range(startDate, endDate, freq="Y").year)
         # return 预提汇总表路径，下载开始日期，下载结束日期， 文件最新标识，下载日期范围年份跨度
@@ -229,7 +230,8 @@ def getQryTimeRange(saveDir, keyWord, timeFmtStr, user=""):
         # return filePath, startDate, endDate, lastFlag
 
         """ 变更：订单表不再是不断汇总的形式，每次直接下载近1年的表"""
-        startDay = datetime(year=nowday.year - 1, month=1, day=1)
+        # startDay = datetime(year=nowday.year - 1, month=1, day=1)
+        startDay = datetime(year=nowday.year - 1, month=nowday.month, day=nowday.day)
         startDate = startDay.strftime(timeFmtStr)
         endDate = nowday.strftime(timeFmtStr)
         return startDate, endDate
@@ -237,13 +239,15 @@ def getQryTimeRange(saveDir, keyWord, timeFmtStr, user=""):
     elif keyWord == "业绩表":
         """
         华为业绩表：文件名:账号_2020业绩表（20210203）.xlsx
-        1.每个账号华为业绩表均会下载2020-当年的数据，重新下载的年份的数据均需要替换
+        1.每个账号华为业绩表均会下载近三年的数据，重新下载的年份的数据均需要替换
         2.n年的数据需要在>n年下载才无需进行替换
         3.如有跨年情况，上次为20211228下载的2021年数据，本次需要下载到2022年数据，则2021年数据需要重新下载，在下次执行时即不需要
         """
         fileList = glob.glob(f"{saveDir}\\{user}_*{keyWord}（*）.xlsx")
-        # totalYearList：从2020年到当年的所有年
-        totalYearList = list(pd.period_range(2020, nowday.year, freq="Y").year)
+        # startYear：当前年前两年，例如2026年则为2024年
+        startYear = nowday.year - 2
+        # totalYearList：从startYear年到当年的所有年
+        totalYearList = list(pd.period_range(startYear, nowday.year, freq="Y").year)
         totalYearList = [str(i) for i in totalYearList]
         # 汇总表目录中的业绩表已经存在的数据年份
         existYear = []
@@ -264,13 +268,16 @@ def getQryTimeRange(saveDir, keyWord, timeFmtStr, user=""):
                 if matchObj.group(2) < nowday.strftime("%Y%m%d"):
                     downYearList.append(matchObj.group(1))
                     deleteFileList.append(filePath)
-        # 汇总表目录中从2020-当年的数据，除去已经存在并校验的数据，缺失的年份需重新下载
+        # 汇总表目录中从2021-当年的数据，除去已经存在并校验的数据，缺失的年份需重新下载
         for i in existYear:
-            totalYearList.remove(i)
+            try:
+                totalYearList.remove(i)
+            except ValueError:
+                pass
         downYearList.extend(totalYearList)
         # return 下载的年份列表，需要删除的文件列表
         return downYearList, deleteFileList
-    elif keyWord == "订单全字段报表":  # todo：1.配置表中的每个账号必须已经有汇总数据，新账号先自行下载一部分数据按指定规则命名即可，否则不会下载改新账号数据 2.默认下载数据的开始截止时间为 01:00:00
+    elif keyWord == "订单全字段报表":  # todo：1.配置表中的每个账号必须已经有汇总数据，新账号先自行下载一部分数据按指定规则命名即可，否则不会下载改新账号
         """
         华为订单全字段报表：文件名:账号_订单全字段报表_20210728.xlsx
         1.日期表示文件保存的截止日期，华为订单全字段报表会下载截止到当天01:00:00的数据，再次下载时无需下载重复日期的数据
@@ -349,7 +356,7 @@ def match_validData(filepath, excludeCode: list, delPath):
     df = df.query("备注 not in ['已销未提', '部分已销未提']")
 
     # 筛选数据需要的列 --20250429 增加“项目注释”列，用于填充”价外费用“（后面删除这一列）
-    df = df[usedCol+['项目注释']]
+    df = df[usedCol+['项目注释']+['订单类型备注']]
 
     # 获取排除不参与计算的销售员编码后的数据
     df = df.query("销售员编码 not in @excludeCode")
@@ -359,7 +366,7 @@ def match_validData(filepath, excludeCode: list, delPath):
     delList = dfConf["人员编号"].tolist()
 
     # 筛选出”产品组”列为PU、HI、HT、QJ且QJ不在"分销销售名单中"的数据
-    df = df.query("产品组 in ['PU', 'HI', 'HT'] or (产品组 == 'QJ' and 销售员编码 not in @delList)")
+    df = df.query("产品组 in ['PU', 'HI', 'HT'] or (产品组 == 'QJ' and 销售员编码 not in @delList) or 订单类型备注 == '政企分销'")
     # 筛选出“事业部”不为“商业业务部”的数据
     # df = df.query("事业部 != '商业业务部'")
 
@@ -405,13 +412,20 @@ def addExtraData(df, extraPath):
     # “销售明细补充”外挂表中“销售订单号”列为extraOrderList中的值时为补充数据，其他数据为人工添加的matchCol未匹配到的数据
     df_extra = pd.read_excel(extraPath, dtype=str, parse_dates=dateColList,
                              date_parser=lambda x: myDateParser(x))
+    # 删除表头为空的多余列（如“Unnamed: 38”），避免随append进入结果表
+    df_extra = df_extra.loc[:, ~df_extra.columns.str.startswith("Unnamed")]
+    # 删除因表头重复被pandas自动加".1/.2"后缀的重名列（如“市场类型.1”、“合并前批次.1”），避免随append进入结果表
+    dupeSuffixCols = [c for c in df_extra.columns if re.fullmatch(r".+\.\d+", c)]
+    if dupeSuffixCols:
+        print(f"警告：销售明细补充表存在重复表头，已剔除列：{dupeSuffixCols}，请检查该表表头")
+        df_extra = df_extra.drop(columns=dupeSuffixCols)
     df_extra["销售订单号"] = df_extra["销售订单号"].str.strip()
     validDf = df_extra.query("销售订单号.isin(@extraOrderList)")
     initMatchDf = df_extra.query("~销售订单号.isin(@extraOrderList)")
     df = df.append(validDf)
 
     # 删除df中的”服务产品线“和”服务产品类别“列
-    cols_to_drop = [col for col in ["服务产品线", "服务产品线类别"] if col in df.columns]
+    cols_to_drop = [col for col in ["服务产品线", "服务产品类别"] if col in df.columns]
     if cols_to_drop:
         df.drop(columns=cols_to_drop, inplace=True)
 
@@ -440,6 +454,16 @@ def handleMovementDetail(addfilePath, finalPath, dateFlag, finalPathAdd, BO_file
     """
     # 读取物料移动明细表
     df_wl = pd.read_html(addfilePath, header=0)[0].fillna("").astype(str)
+    # 当表格仅为表头（无数据行）或缺少“参照”列时，无需处理数据，仅重命名文件并返回
+    if df_wl.empty or "参照" not in df_wl.columns:
+        newFileName = "物料移动明细汇总_" + dateFlag.replace("/", "") + ".xlsx"
+        newFileName_add = "物料移动明细汇总(新增列)_" + dateFlag.replace("/", "") + ".xlsx"
+        newFilePath = os.path.join(os.path.dirname(finalPath), newFileName)
+        newFilePathAdd = os.path.join(os.path.dirname(finalPathAdd), newFileName_add)
+        os.rename(finalPath, newFilePath)
+        os.rename(finalPathAdd, newFilePathAdd)
+        gc.collect()
+        return newFilePath
     # 删除后面的空记录行
     df_wl.drop(df_wl[df_wl["参照"] == ""].index, inplace=True)
     # 将“本位币金额列”转为float类型
@@ -453,7 +477,6 @@ def handleMovementDetail(addfilePath, finalPath, dateFlag, finalPathAdd, BO_file
     df_pivot["批次2"] = df_pivot["批次"]
     # 重新排序列顺序
     df_pivot = df_pivot[["批次", "Z29", "批次2", "Z30"]]
-
     # 修改列名
     newColumns = ["Z29批次", "Z29本位币金额", "Z30批次", "Z30本位币金额"]
     df_pivot.columns = newColumns
@@ -803,6 +826,10 @@ def matchProject1(series):
     :return: 返回"下单合同号"、"项目名称"、"评审二代"
     """
 
+    # 优先判断折让
+    if "折让" in series["合同号（客户PO号）"] or "折让" in series["物料名称"]:
+        return pd.Series(data=["折让", "", ""], index=matchCol)
+
     if "价外费用" in series["物料名称"]:
         if series["物料号"] in ["600-072584", "600-072588", "600-072592", "600-072596", "600-217668"]:
             return pd.Series(data=["罚息", "", ""], index=matchCol)
@@ -814,8 +841,6 @@ def matchProject1(series):
             return pd.Series(data=["折旧费", "", ""], index=matchCol)
         else:
             return pd.Series(data=["价外费用", "", ""], index=matchCol)  # 后面将"价外费用"替换成BO采购信息中的"下单合同号"
-    elif "折让" in series["合同号（客户PO号）"] or "折让" in series["物料名称"]:
-        return pd.Series(data=["折让", "", ""], index=matchCol)
     # elif series["批次"].startswith("WG"):
     #     return pd.Series(data=["外购", "", ""], index=matchCol)
     elif series["批次"].startswith("D") and re.match("[A-Z]{3}.*", series["批次"], re.I):
@@ -1074,30 +1099,27 @@ def matchingMovementTable(series, index_, df_Move, matchDict):
 
 
 # 匹配“采购类型”
+# 匹配"采购类型"
 def matchCGLX(series):
     """
     :param series: DataFrame行series
     :return: 返回"采购类型"
     """
     series = series.copy().fillna("")
-    if "价外费用" in series["物料名称"]:
+    if series["下单合同号"] == "折让":
+        return "折让"
+    elif "价外费用" in series["物料名称"]:
         return "价外费用"
-    elif (series["下单合同号"] == "外购" or series["批次"].startswith("WG") or "NCS" in series["批次"] or
-            "ECAS" in series["批次"] or series["批次"]==''):
+    elif (series["下单合同号"] == "外购" or series["批次"].startswith("WG") or "NCS" in series["批次"] or "ECAS" in series["批次"]
+          or (series["批次"]==''and (not series["下单合同号"].startswith("CY") or not series["下单合同号"].startswith("1Y")))):
         return "外购"
     elif series["下单合同号"] == "样机借转销":
         return "渠道分销"
-    elif series["下单合同号"] == "折让":
-        return "折让"
     elif (series["下单合同号"] and not series["下单合同号"].startswith("CY") and not series["下单合同号"].startswith("1Y") and
           not '\u4e00' <= series["下单合同号"][0] <= '\u9fa5' and not series["采购类型"] == "外购"):
-        return "鲲泰"
+        return "内部采购"
     elif series["下单合同号"].startswith("CY"):
-        return "超聚变"
-    elif series["区域"] == "创新业务":
-        return "创新业务"
-    elif "公有云" in series["项目名称"]:
-        return "公有云"
+        return "内部采购"
     else:
         return "原厂下单"
 
@@ -1119,6 +1141,11 @@ def matchCGLX_2(series):
             return "折旧费"
         else:
             return "价外费用"
+    elif (series["下单合同号"] and not series["下单合同号"].startswith("CY") and not series["下单合同号"].startswith("1Y") and
+          not '\u4e00' <= series["下单合同号"][0] <= '\u9fa5' and not series["采购类型"] == "外购"):
+        return "鲲泰"
+    elif series["下单合同号"].startswith("CY"):
+        return "超聚变"
     else:
         return ""
 
@@ -1134,18 +1161,22 @@ def matchYSFS(series, BoTransDict, HWOrderDict):
     """
     purchaseType = series["采购类型"]
     orderNum = series["下单合同号"]
-    if purchaseType == "鲲泰":
+    if purchaseType == "内部采购" or purchaseType == "外购":
         # return KTOrderDict.get(orderNum, "鲲泰外挂表未匹配到")
         # --20250429 参考"库存地"字段最后两个字符判断
         stock_last2 = series["库存地"][-2:]
         if stock_last2 == "99":
             return "汽运"
-        elif stock_last2 == "01" or stock_last2 == "XN" or stock_last2 == '':
+        else:
+            # 调整：库存地末两位非“99”的一律自提
             return "自提"
-    elif purchaseType in ["公有云", "服务", "服务预提", "渠道分销", "外购", "价外费用", "折让"]:
+        # 原自提逻辑（仅末两位为01/XN/空时判定自提），已被上面的else取代，保留备查
+        # elif stock_last2 == "01" or stock_last2 == "XN" or stock_last2 == '':
+        #     return "自提"
+    elif purchaseType in ["公有云", "服务", "服务预提", "渠道分销", "价外费用", "折让"]:
         return "自提"
-    if purchaseType == "超聚变":
-        return BoTransDict.get(orderNum, "自提")
+    # if purchaseType == "超聚变":
+    #     return BoTransDict.get(orderNum, "自提")
     else:  # todo:华为订单表未匹配到的默认值为"自提"
         return HWOrderDict.get(orderNum, "华为订单表未匹配到")
 
@@ -1191,13 +1222,19 @@ def matchProduct(series, confDict):
     purchaseType = series["采购类型"]
     contractNum = series["下单合同号"]
     productGroup = series["产品组"]
+    batchNum = series["批次"]
+    # 显式指定返回Series的index，避免依赖pandas版本差异下的按位置对齐行为
+    resultIndex = ["产品", "产品线", "市场类型"]
 
-    if purchaseType == "鲲泰":
-        return pd.Series(data=["鲲泰", "鲲泰", ""])
+    # 前置规则：“批次”末两位为字母且末位为X的订单（不分大小写），产品、产品线均标记为“XPN产品”（不再走业绩表匹配）
+    if re.search(r"[A-Za-z][Xx]$", str(batchNum).strip()):
+        return pd.Series(data=["XPN产品", "XPN产品", ""], index=resultIndex)
+    elif purchaseType == "鲲泰":
+        return pd.Series(data=["鲲泰", "鲲泰", ""], index=resultIndex)
     elif productGroup == "QJ":
-        return pd.Series(data=["超聚变", "超聚变", ""])
+        return pd.Series(data=["超聚变", "超聚变", ""], index=resultIndex)
     else:
-        return pd.Series(data=confDict.get(contractNum, ["不计入业绩", "不计入业绩", ""]))
+        return pd.Series(data=confDict.get(contractNum, ["不计入业绩", "不计入业绩", ""]), index=resultIndex)
 
 
 # 生成月份（不对na和空值处理）
@@ -1235,6 +1272,11 @@ def calDataStep2(df, BO_file):
     :param BO_file: BusinessObjects采购信息下载路径
     :return:处理后的df，BO采购信息字典{批次：[下单合同号, 项目名称, 评审二代]}，BO下单合同号对应的运输方式字典{下单合同号：运输方式}
     """
+        # 最小新增：折让数据隔离，不参与BO匹配避免覆盖
+    mask_zhe = df["下单合同号"] == "折让"
+    df_zhe = df[mask_zhe].copy()
+    df = df[~mask_zhe]
+    
     # reg = "|".join(ignoreCharsList)
     reg = "".join(ignoreCharsList)
     # 读取BO下载的采购信息，忽略“华为_厂商PO号”部分特殊字符，将长度过低的数据去除
@@ -1249,26 +1291,26 @@ def calDataStep2(df, BO_file):
     # 去重（保留最后一条数据）并匹配到销售明细df中
     df_BO_pc = df_BO.drop_duplicates("批次", keep="last", ignore_index=True)
     matchDict = dict(zip(df_BO_pc["批次"], df_BO_pc[boMatchCol].values.tolist()))
-    # --20250813
-    df_BO_po = df_BO.drop_duplicates("华为_厂商PO号", keep="last", ignore_index=True)
-    po_matchDict = dict(zip(df_BO_po["华为_厂商PO号"], df_BO_po[["项目名称(查询 1 用 系统科技销售管理采购信息)", "签约客户名称"]].values.tolist()))
-
-    # logger.info(matchDict)
-    # df.loc[df["下单合同号"] == '', matchCol] = df['批次'].apply(matchProject2, args=(matchDict, matchCol,))
-    df.loc[df["下单合同号"] == '', matchCol] = df.loc[df["下单合同号"] == '', "批次"].apply(lambda x: pd.Series(data=matchDict.get(x, ["", "", ""]), index=matchCol))
-
-    # --20250807 下单合同号 新增批次和区域的匹配
-    df.loc[df["批次"] == '', ["下单合同号"]] = df.loc[df["批次"] == '', "项目注释"].apply(lambda x: str(x).split(';')[0] if pd.notna(x) else "")
-    df.loc[df["区域"] == '创新业务', ["下单合同号"]] = df.loc[df["区域"] == '创新业务', "项目注释"].apply(lambda x: str(x).split(';')[0] if pd.notna(x) else "")
-    # --20250429 新增”价外费用“的填充，然后替换”价外费用“，并删除”项目注释“列
-    # df.loc[df["下单合同号"] == '价外费用', ["项目名称", "评审二代"]] = df.loc[df["下单合同号"] == '价外费用', "批次"].apply(lambda x: pd.Series(data=matchDict.get(x, ["", "", ""])[1:], index=["项目名称", "评审二代"]))
-    # df.loc[df["下单合同号"] == '价外费用', ["下单合同号"]] = df.loc[df["下单合同号"] == '价外费用', "项目注释"].apply(lambda x: str(x).split(';')[0] if pd.notna(x) else "")
-    mask = df["下单合同号"] == '价外费用'
-    if mask.any():
-        df.loc[mask, ["项目名称", "评审二代"]] = df.loc[mask, "批次"].apply(lambda x: pd.Series(data=matchDict.get(x, ["", "", ""])[1:], index=["项目名称", "评审二代"]))
-        df.loc[mask, ["下单合同号"]] = df.loc[mask, "项目注释"].apply(lambda x: str(x).split(';')[0] if pd.notna(x) else "")
-    df.loc[df["项目名称"] == '', ["项目名称", "评审二代"]] = df.loc[df["项目名称"] == '', "下单合同号"].apply(lambda x: pd.Series(data=po_matchDict.get(x, ["", ""]), index=["项目名称", "评审二代"]))
-    df.drop(columns=["项目注释"], errors='ignore', inplace=True)
+    # # --20250813
+    # df_BO_po = df_BO.drop_duplicates("华为_厂商PO号", keep="last", ignore_index=True)
+    # po_matchDict = dict(zip(df_BO_po["华为_厂商PO号"], df_BO_po[["项目名称(查询 1 用 系统科技销售管理采购信息)", "签约客户名称"]].values.tolist()))
+    #
+    # # logger.info(matchDict)
+    # # df.loc[df["下单合同号"] == '', matchCol] = df['批次'].apply(matchProject2, args=(matchDict, matchCol,))
+    # df.loc[df["下单合同号"] == '', matchCol] = df.loc[df["下单合同号"] == '', "批次"].apply(lambda x: pd.Series(data=matchDict.get(x, ["", "", ""]), index=matchCol))
+    #
+    # # --20250807 下单合同号 新增批次和区域的匹配
+    # df.loc[df["批次"] == '', ["下单合同号"]] = df.loc[df["批次"] == '', "项目注释"].apply(lambda x: str(x).split(';')[0] if pd.notna(x) else "")
+    # df.loc[df["区域"] == '创新业务', ["下单合同号"]] = df.loc[df["区域"] == '创新业务', "项目注释"].apply(lambda x: str(x).split(';')[0] if pd.notna(x) else "")
+    # # --20250429 新增”价外费用“的填充，然后替换”价外费用“，并删除”项目注释“列
+    # # df.loc[df["下单合同号"] == '价外费用', ["项目名称", "评审二代"]] = df.loc[df["下单合同号"] == '价外费用', "批次"].apply(lambda x: pd.Series(data=matchDict.get(x, ["", "", ""])[1:], index=["项目名称", "评审二代"]))
+    # # df.loc[df["下单合同号"] == '价外费用', ["下单合同号"]] = df.loc[df["下单合同号"] == '价外费用', "项目注释"].apply(lambda x: str(x).split(';')[0] if pd.notna(x) else "")
+    # mask = df["下单合同号"] == '价外费用'
+    # if mask.any():
+    #     df.loc[mask, ["项目名称", "评审二代"]] = df.loc[mask, "批次"].apply(lambda x: pd.Series(data=matchDict.get(x, ["", "", ""])[1:], index=["项目名称", "评审二代"]))
+    #     df.loc[mask, ["下单合同号"]] = df.loc[mask, "项目注释"].apply(lambda x: str(x).split(';')[0] if pd.notna(x) else "")
+    # df.loc[df["项目名称"] == '', ["项目名称", "评审二代"]] = df.loc[df["项目名称"] == '', "下单合同号"].apply(lambda x: pd.Series(data=po_matchDict.get(x, ["", ""]), index=["项目名称", "评审二代"]))
+    # df.drop(columns=["项目注释"], errors='ignore', inplace=True)
 
     """生成{下单合同号：运输方式}字典"""
     dfBo_copy["发货方式"] = dfBo_copy["发货方式"].map(lambda x: BoDeliveryDict.get(x, ""))
@@ -1277,10 +1319,66 @@ def calDataStep2(df, BO_file):
 
     # # 判断是否有数据未匹配到
     # flag = df.query("下单合同号 == ''").empty
+    # 合并折让数据
+    df = pd.concat([df, df_zhe], ignore_index=True)
 
     # 清理内存
     gc.collect()
     return df, matchDict, BoTransDict
+
+def calDataStep2_crm(df, crm_file, matchDict):
+    """
+    :param df: 需要处理的df
+    :param crm_file: CRM外挂表路径，包含"商机名称（必填）"和"关联的厂商PO号"两列
+    :param matchDict: BO采购信息字典{批次：[下单合同号, 项目名称, 评审二代]}
+    :return: 处理后的df
+    """
+    mask_zhe = df["下单合同号"] == "折让"
+    df_zhe = df[mask_zhe].copy()
+    df = df[~mask_zhe]
+
+    # 读取CRM外挂表，拆分"关联的厂商PO号"中用";"隔开的多个PO号
+    df_crm = pd.read_excel(crm_file, dtype=str).fillna("")
+    df_crm["关联的厂商PO号"] = df_crm["关联的厂商PO号"].str.replace("；", ";")  # 统一中英文分号
+    df_crm = df_crm.assign(**{"关联的厂商PO号": df_crm["关联的厂商PO号"].str.split(";")}).explode("关联的厂商PO号")
+    df_crm["关联的厂商PO号"] = df_crm["关联的厂商PO号"].str.strip()
+    df_crm = df_crm[df_crm["关联的厂商PO号"] != ""]
+    # 生成{PO号: 商机名称}字典，去重保留最后一条
+    df_crm = df_crm.drop_duplicates("关联的厂商PO号", keep="last", ignore_index=True)
+    crm_dict = dict(zip(df_crm["关联的厂商PO号"], df_crm["商机名称（必填）"]))
+    print(f"CRM外挂表拆分后大小为：{df_crm.shape}")
+
+    # "下单合同号"取值：用"项目注释"列填充
+    # 条件：物料名称包含价外费用 OR 批次空白 OR 批次WG开头 OR 批次含NCS OR 批次含ECAS OR 批次KT开头
+    fill_mask = (
+        df["物料名称"].str.contains("价外费用", na=False) |
+        (df["批次"] == '') |
+        df["批次"].str.startswith("WG", na=False) |
+        df["批次"].str.contains("NCS", na=False) |
+        df["批次"].str.contains("ECAS", na=False) |
+        df["批次"].str.startswith("KT", na=False)
+    )
+    df.loc[fill_mask, ["下单合同号"]] = df.loc[fill_mask, "项目注释"].apply(
+        lambda x: str(x).split(';')[0] if pd.notna(x) else "")
+
+    # 下单合同号还是空时，按BO表的批次来匹配
+    # df.loc[df["下单合同号"] == '', "下单合同号"] = df.loc[df["下单合同号"] == '', "批次"].apply(lambda x: matchDict.get(x, [""])[0])
+    df.loc[df["下单合同号"] == '', matchCol] = df.loc[df["下单合同号"] == '', "批次"].apply(lambda x: pd.Series(data=matchDict.get(x, ["", "", ""]), index=matchCol))
+
+    # "项目名称"和"评审二代"仅在fill_mask范围内取值
+    # "项目名称"：用"下单合同号"关联CRM的"关联的厂商PO号"匹配"商机名称（必填）"
+    df.loc[fill_mask, "项目名称"] = df.loc[fill_mask, "下单合同号"].map(crm_dict).fillna("")
+    # "评审二代"：直接取df中的"客户名称"
+    df.loc[fill_mask, "评审二代"] = df.loc[fill_mask, "客户名称"]
+
+    df = pd.concat([df, df_zhe], ignore_index=True)
+
+    # 合并折让数据后再删除“项目注释”列，避免df_zhe将该列重新引入
+    df.drop(columns=["项目注释"], errors='ignore', inplace=True)
+
+    # 清理内存
+    gc.collect()
+    return df
 
 
 # @logfun
@@ -1292,6 +1390,11 @@ def calDataStep3(df: pd.DataFrame, moveFilePath, matchDict):
     :param matchDict: BusinessObjects采购信息字典{批次：[下单合同号, 项目名称, 评审二代]}
     :return: 处理后的df
     """
+
+    mask_zhe = df["下单合同号"] == "折让"
+    df_zhe = df[mask_zhe].copy()
+    df = df[~mask_zhe]
+
     global addDataFrame, recordDict, df_Move
 
     addDataFrame = pd.DataFrame()  # 记录切割后的数据（需要插入到数据集中）、
@@ -1339,6 +1442,8 @@ def calDataStep3(df: pd.DataFrame, moveFilePath, matchDict):
     # # 判断是否有数据未匹配到
     # flag = df.query("下单合同号 == ''").empty
 
+    df = pd.concat([df, df_zhe], ignore_index=True)
+
     # 清理内存
     gc.collect()
 
@@ -1352,6 +1457,11 @@ def matchExtraData(df: pd.DataFrame, initMatchDf: pd.DataFrame):
     :param initMatchDf:“销售明细补充”外挂表中人工新增的[下单合同号, 项目名称, 评审二代]的数据
     :return: 处理后的df
     """
+
+    mask_zhe = df["下单合同号"] == "折让"
+    df_zhe = df[mask_zhe].copy()
+    df = df[~mask_zhe]
+
     # 将数据集及人工匹配数据的calAmountCol列转为数字类型
     df[calAmountCol] = pd.to_numeric(df[calAmountCol], errors='coerce')
     initMatchDf[calAmountCol] = pd.to_numeric(initMatchDf[calAmountCol], errors='coerce')
@@ -1374,6 +1484,7 @@ def matchExtraData(df: pd.DataFrame, initMatchDf: pd.DataFrame):
                 f"补充表数据为{df_Match_.values.tolist()},匹配到的数据为{df_Match[['销售订单号', '销售订单行项目', calAmountCol]].values.tolist()}\n"
                 f"销售明细表对应数据为{target_df_.values.tolist()}，匹配到的数据为{target_df[['销售订单号', '销售订单行项目', calAmountCol]].values.tolist()}")
         df.loc[(df["销售订单号"] == orderNum) & (df["销售订单行项目"] == oneProject) & (df[calAmountCol] == amount), matchCol] = df_Match[matchCol].values
+    df = pd.concat([df, df_zhe], ignore_index=True)
     return df
 
 
@@ -1389,9 +1500,11 @@ def calDataStep4(df: pd.DataFrame, BoTransDict, HWOrderPathList, KTconfigPath):
     # 匹配采购类型
     # df["采购类型"] = df.apply(matchCGLX, axis=1)
     df.loc[df["采购类型"] == '', "采购类型"] = df.loc[df["采购类型"] == ''].apply(matchCGLX, axis=1)
-    # 在"采购类型"后增加一列"采购类型-二级分类"，取值规则为matchCGLX_2
-    col_position = df.columns.get_loc("采购类型") + 1
-    df.insert(col_position, "采购类型-二级分类", df.apply(matchCGLX_2, axis=1))
+    # 在"采购类型"后增加一列"采购类型-二级分类"，仅对该列为空的行取值
+    if "采购类型-二级分类" not in df.columns:
+        col_position = df.columns.get_loc("采购类型") + 1
+        df.insert(col_position, "采购类型-二级分类", "")
+    df.loc[df["采购类型-二级分类"] == '', "采购类型-二级分类"] = df.loc[df["采购类型-二级分类"] == ''].apply(matchCGLX_2, axis=1)
 
     '''
     # 匹配销售类型
@@ -1588,6 +1701,16 @@ def calDataStep6(df: pd.DataFrame, HWYJPathList, productConfPath, saveDir):
     df.loc[df[addCol[-1]] != "", addCol[-1]] = df.loc[df[addCol[-1]] != ""].apply(
         lambda x: x[addCol[-1]] if x["下单合同号"] == "未匹配原因：采购信息表无该批次" else "", axis=1)
     # 数据写入文件
+    # 兜底删除多余列（表头为空的Unnamed列、“项目注释”列）
+    df = df.loc[:, ~df.columns.str.startswith("Unnamed")]
+    df = df.drop(columns=["项目注释"], errors="ignore")
+    # 兜底删除重复列（如外部表带入的“市场类型.1”、“合并前批次.1”），仅保留第一列
+    if df.columns.duplicated().any():
+        dupCols = df.columns[df.columns.duplicated()].tolist()
+        print(f"警告：结果数据存在重复列，已剔除：{dupCols}")
+        df = df.loc[:, ~df.columns.duplicated()]
+    # 将“订单类型备注”移到最后一列
+    df = df[[c for c in df.columns if c != "订单类型备注"] + ["订单类型备注"]]
     finalPath = os.path.join(saveDir, "销售明细.xlsx")
     df.to_excel(finalPath, sheet_name="销售明细", index=False)
 
@@ -1656,8 +1779,9 @@ def setStyle(finalPath, originalCols):
     ws.range("%s1:%s1" % (colIndex2, colIndex3)).color = (255, 192, 0)
     ws.range("%s1:%s1" % (colIndex2, colIndex3)).font.color = (0, 0, 0)
     ws.range("%s1:%s1" % (colIndex2, colIndex3)).font.bold = True
-    # "合并前批次"列背景色变为红色
-    ws.range("%s1" % colIndex3).color = (255, 0, 0)
+    # "合并前批次"列背景色变为红色（按列名定位，避免“订单类型备注”移到末列后被误标红）
+    mergeCol = get_column_letter(allColumnsList.index("合并前批次") + 1)
+    ws.range(f"{mergeCol}1").color = (255, 0, 0)
 
     # 新增数据设置格式, "实际税率"保留两位小数，其他数字列为千分位显示整数
     for col in ["订单成本（利润中心货币）", "实际税率", "合同金额", "合同不含税金额", "成本总价"]:
@@ -1678,6 +1802,52 @@ def setStyle(finalPath, originalCols):
     wb.save(finalPath)
     wb.close()
     app.quit()
+
+# 遍历文件夹，获取最新的FY26销售明细(*月)_****.xlsx 文件
+def findLatestSalesDetailFile(baseDir, maxBackDays=90):
+    """
+    从今天日期的文件夹开始，向前回溯查找销售明细Excel文件。
+    文件夹结构：baseDir\2026年\6月\18日
+    文件名格式：FY**销售明细(*月)_****.xlsx（如 FY26销售明细(6月)_0617.xlsx）
+
+    :param baseDir: 基础目录路径，如 F:/Uibot项目文件/result
+    :param maxBackDays: 最大回溯天数，默认90天，超过此范围仍未找到则返回None
+    :return: 找到的文件完整路径，若未找到返回None
+    """
+    today = datetime.today()
+
+    for i in range(maxBackDays):
+        checkDate = today - timedelta(days=i)
+        yearStr = str(checkDate.year)
+        monthStr = str(checkDate.month)
+        dayStr = str(checkDate.day)
+
+        targetDir = os.path.join(baseDir, f'{yearStr}年', f'{monthStr}月', f'{dayStr}日')
+
+        if not os.path.exists(targetDir):
+            continue
+
+        prevDate = checkDate - timedelta(days=1)
+        prevMonthStr = str(prevDate.month).zfill(2)
+        prevDayStr = str(prevDate.day).zfill(2)
+        file_name = f'FY{yearStr[2:4]}销售明细({int(prevMonthStr)}月)_{prevMonthStr}{prevDayStr}.xlsx'
+        filePath = os.path.join(targetDir, file_name)
+
+        if os.path.exists(filePath):
+            return filePath
+
+    return ''
+
+
+# 将模板文件复制为目标文件
+def copyFile(templatePath, targetPath):
+    """
+    :param templatePath: 模板文件路径
+    :param targetPath: 目标文件路径
+    :return: 目标文件路径
+    """
+    shutil.copyfile(templatePath, targetPath)
+    return targetPath
 
 
 """
@@ -1713,6 +1883,8 @@ logger = None
 calYearMonth = ""
 
 if __name__ == "__main__":
+    # aa = getQryTimeRange(r'D:\xc_files\毛利分析\汇总表', "订单全字段报表", "%Y-%m-%d", 'kuntai_pm')
+    bb = findLatestSalesDetailFile(r'F:\Uibot项目文件\result')
     # g_dictGlobal = {"销售日报": r"C:\Users\11598\Desktop\测试文件\FY23销售明细(2月)_0205.xlsx",
     #                 "分销销售名单": r"C:\Users\11598\Desktop\测试文件\分销销售名单.xlsx",
     #                 "BO下载路径": r"C:\Users\11598\Desktop\测试文件\BO采购信息表.xls",
@@ -1722,17 +1894,19 @@ if __name__ == "__main__":
     #                 "产品线": r"C:\Users\11598\Desktop\测试文件\产品线-22年.xlsx",
     #                 "结果保存路径": r"C:\Users\11598\Desktop\测试文件",
     #                 }
-    g_dictGlobal = {"销售日报": r"D:\xc_files\销售明细\FY25销售明细(8月)_0806.xlsx",
+    g_dictGlobal = {"销售日报": r"D:\xc_files\销售明细\731\FY26销售明细(8月)_0803.xlsx",
                     "分销销售名单": r"D:\xc_files\销售明细\分销销售名单.xlsx",
                     "BO下载路径": r"D:\xc_files\销售明细\BO采购信息表.xls",
+                    "CRM外挂表路径": r"D:\xc_files\销售明细\CRM外挂表.xlsx",
                     "销售明细补充表路径": r"D:\xc_files\销售明细\销售明细补充.xlsx",
-                    "物料移动明细": r"D:\xc_files\销售明细\物料移动明细汇总_20250806.xlsx",
-                    "OA预提表路径": r"D:\xc_files\销售明细\预提表_20250807.xlsx",
+                    "物料移动明细": r"D:\xc_files\销售明细\物料移动明细汇总_20260803.xlsx",
+                    "OA预提表路径": r"D:\xc_files\销售明细\预提表_20260804.xlsx",
                     "产品线": r"D:\xc_files\销售明细\产品线-22年.xlsx",
                     "结果保存路径": r"D:\xc_files\销售明细\result",
                     }
     g_selectPath = g_dictGlobal["销售日报"]
     BO_filePath = g_dictGlobal["BO下载路径"]
+    crm_file = g_dictGlobal["CRM外挂表路径"]
     ytPath = g_dictGlobal["OA预提表路径"]
     moveFilePath = g_dictGlobal["物料移动明细"]
     orderFileList = getSameFormatFile(g_dictGlobal["结果保存路径"], "订单表")
@@ -1750,6 +1924,16 @@ if __name__ == "__main__":
     # initMatchDf: “销售明细补充”外挂表中人工新增的[下单合同号, 项目名称, 评审二代]的数据
     df, initMatchDf = addExtraData(df, g_dictGlobal["销售明细补充表路径"])
 
+    # ==============================================
+    # 【唯一修改：提前标记折让，不影响任何原有逻辑】
+    # ==============================================
+    mask_zhe = (
+        df["合同号（客户PO号）"].str.contains("折让", na=False) |
+        df["物料名称"].str.contains("折让", na=False) |
+        (df["销售订单号"] == "返款抵欠款")
+    )
+    df.loc[mask_zhe, matchCol] = ["折让", "", ""]
+
     # 依据"物料名称"、"批次"的内容初步匹配"下单合同号"、"项目名称"、"评审二代"
     df = calDataStep1(df)
 
@@ -1757,6 +1941,9 @@ if __name__ == "__main__":
     # matchDict：BusinessObjects采购信息字典{批次：[下单合同号, 项目名称, 评审二代]}
     # BoTransDict: BO下单合同号对应的运输方式字典{下单合同号：运输方式}
     df, matchDict, BoTransDict = calDataStep2(df, BO_filePath)
+
+    # 通过”项目注释“匹配"下单合同号"、通过CRM外挂表匹配"项目名称"、"评审二代"
+    df = calDataStep2_crm(df, crm_file, matchDict)
 
     # 通过物料移动明细表匹配"下单合同号"、"项目名称"、"评审二代"
     df = calDataStep3(df, moveFilePath, matchDict)

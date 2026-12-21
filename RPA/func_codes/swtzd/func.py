@@ -5,6 +5,7 @@
 import os
 import re
 import shutil
+import time
 from datetime import datetime, timedelta
 
 import pandas as pd
@@ -62,6 +63,63 @@ def excelInserRow(ws, startRow, totalNum):
             calRow = baseNum + startRow - 1
 
 
+# Excel 弹窗或忙碌时 COM 调用会被拒绝，错误码固定为以下两个（RETRYLATER / CALL_REJECTED）
+COM_BUSY_ERRNOS = (-2147418111, -2147417846)
+
+
+# COM 调用重试：Excel 短暂忙碌时等待重试，避免直接抛出“消息筛选器显示应用程序正在使用中”
+def comRetry(func, *args, **kwargs):
+    for attempt in range(10):
+        try:
+            return func(*args, **kwargs)
+        except Exception as err:
+            if err.args and err.args[0] in COM_BUSY_ERRNOS and attempt < 9:
+                time.sleep(1)
+                continue
+            raise
+
+
+# 同步复制文件，替代 cmd 的 copy（copy 异步返回，且目标已存在时会等待覆盖确认导致文件被占）
+def copyFile(src, dst, timeout=60):
+    deadline = time.time() + timeout
+    while True:
+        try:
+            shutil.copyfile(src, dst)
+            return
+        except PermissionError:
+            if time.time() > deadline:
+                raise RuntimeError(f"文件被其他程序占用，无法写入：{dst}")
+            time.sleep(1)
+
+
+# 释放上一轮未正常结束的 Excel 实例对目标文件的占用
+# 只处理与目标同路径的工作簿（本流程自己生成的结果文件），不动其他表格
+def releaseExcelLock(path):
+    target = os.path.normcase(os.path.abspath(path))
+    for app in list(xw.apps):
+        try:
+            books = list(app.books)
+        except Exception:
+            continue  # 该实例正处于弹窗状态，无法交互
+        matched = [book for book in books if os.path.normcase(os.path.abspath(book.fullname)) == target]
+        if not matched:
+            continue
+        try:
+            app.display_alerts = False
+        except Exception:
+            pass
+        for book in matched:
+            try:
+                book.close(save_changes=False)
+            except Exception:
+                pass
+        try:
+            if not list(app.books):
+                app.quit()
+        except Exception:
+            pass
+
+
 # 获取服务对应的厂商物料编码
 def getFirmCode(df_, rate, serviceName):
     df_ = df_.loc[(df_["服务名称"] == serviceName.strip()) & (df_["税率"] == rate)]
@@ -79,10 +137,10 @@ def resetServiceField(series):
         return None
     else:
         # 如果有“设备/服务”列为服务，但“服务品名”列无数据，则返回默认的服务名称 unNamedService
-        if series["设备/服务"] == "服务" and pd.isna(series["服务品名"]):
+        if series["设备/服务"] == "服务" and pd.isna(series[tzd_field]):
             return unNamedService
         else:
-            return series["服务品名"]
+            return series[tzd_field]
 
 
 # 获取并写入通知单数据
@@ -115,12 +173,18 @@ def getNoticeFileContent(noticeFile, templatePath, saveDir, relationPath):
             df_use = df_use.append(dfdict["变更后配置明细-累计退货"].rename(columns={"退货赔偿金额": "成交总价"}))
     else:  # 商务通知单未变更
         df_use = dfdict["配置明细-物料"]
-    df_use["服务品名"] = df_use.apply(resetServiceField, axis=1)
+    # 判断df_use中是否有“服务品名”列，如果没有，则需要添加
+    global tzd_field
+    if "服务品名" not in df_use.columns:
+        tzd_field = "服务开票名称参考"
+    else:
+        tzd_field = "服务品名"
+    df_use[tzd_field] = df_use.apply(resetServiceField, axis=1)
     df_use["数量"] = pd.to_numeric(df_use["数量"])
     df_use["成交总价"] = pd.to_numeric(df_use["成交总价"])
     df_use = df_use.loc[(df_use["数量"] != 0) & (~df_use["数量"].isna()) & (df_use["成交总价"] != 0) & (~df_use["成交总价"].isna())]
 
-    df_base = df_use.loc[df_use["服务品名"].isna()].copy()
+    df_base = df_use.loc[df_use[tzd_field].isna()].copy()
     df_base["PO"] = msgDict['华为订单号：']
     inputArray = df_base[cols].values.tolist()
 
@@ -136,7 +200,7 @@ def getNoticeFileContent(noticeFile, templatePath, saveDir, relationPath):
     # print(rate)
 
     # 4.对不同的“服务品名”进行分组，获取“附件”数据
-    df_group = df_use.loc[df_use["成交总价"] != 0].groupby(["服务品名"])
+    df_group = df_use.loc[df_use["成交总价"] != 0].groupby([tzd_field])
     attachDict = {}
     idx = 0
     for key, df in df_group:
@@ -173,13 +237,43 @@ def getNoticeFileContent(noticeFile, templatePath, saveDir, relationPath):
         finalPath = os.path.join(saveDir, f"【{msgDict['华为订单号：']}】-合同清单.xlsx")
     else:
         finalPath = os.path.join(saveDir, f"【{msgDict['华为订单号：']}】-合同清单.xlsx")
-    os.popen(f'copy "{templatePath}" "{finalPath}"')
+    releaseExcelLock(finalPath)  # 先释放残留实例的占用，否则 copy 与 open 都会碰壁
+    copyFile(templatePath, finalPath)
 
     # 5. 打开结果文件，写入数据
     app = xw.App(visible=True, add_book=False)
-    # app.display_alerts = False
+    app.display_alerts = False  # 弹窗会阻塞 COM 调用（报“应用程序正在使用中”），必须关闭
     app.screen_updating = True
-    wb = app.books.open(finalPath)
+    wb = None
+    try:
+        # 外部链接更新提示同样是弹窗，open 时直接跳过
+        wb = comRetry(app.books.open, finalPath, update_links=False)
+        writeContractBook(wb, msgDict, inputArray, dataNum, attachDict)
+        comRetry(wb.save, finalPath)
+    finally:
+        # 写入异常也必须退出 Excel：残留进程会锁住结果文件，下次运行继续报占用
+        if wb is not None:
+            try:
+                wb.close()
+            except Exception:
+                pass
+        try:
+            app.quit()
+        except Exception:
+            pass
+
+    # 商务通知单源文件复制到结果文件夹下，用于备份
+    bakPath = os.path.join(saveDir, f"【{msgDict['华为订单号：']}】-商务通知单.xlsm")
+    try:
+        copyFile(noticeFile, bakPath, 10)
+    except Exception as err:  # 备份失败不影响结果文件
+        print(f"商务通知单备份失败：{err}")
+
+    return finalPath
+
+
+# 将合同清单数据写入已打开的工作簿，保存与退出 Excel 由调用方负责
+def writeContractBook(wb, msgDict, inputArray, dataNum, attachDict):
     insertRowFlag = False  # 记录是否进行拆行
     for sheetName in ["合同清单表【模板】", "合同清单-word"]:
         ws = wb.sheets[sheetName]
@@ -294,15 +388,6 @@ def getNoticeFileContent(noticeFile, templatePath, saveDir, relationPath):
                 idx += 1
     else:
         wb.sheets["附件"].delete()
-    wb.save(finalPath)
-    wb.close()
-    app.quit()
-
-    # 商务通知单源文件复制到结果文件夹下，用于备份
-    bakPath = os.path.join(saveDir, f"【{msgDict['华为订单号：']}】-商务通知单.xlsm")
-    os.popen(f'copy "{noticeFile}" "{bakPath}"')
-
-    return finalPath
 
 
 # 四舍五入
@@ -339,6 +424,21 @@ def calTrunc(x, len_=2):
     value = float(value[:idx])
     return value
 
+# 从邮箱名获取所属华为账号名称
+def get_name_by_mail(mail_name):
+    if 'huaweirpa-hefei' in mail_name:
+        return '合神'
+    else:
+        return '北神'
+
+# 判断传入的参数是否为null或其他空值，如果是，默认设为''
+def is_null(x):
+    if x is None or x == '':
+        return ''
+    else:
+        return x
+
+
 
 """
 unNamedService: 商务通知单中【设备/服务】列 = 服务，但【服务品名】列为空时默认的"服务品名"
@@ -346,22 +446,36 @@ cols:结果表需要的列
 """
 unNamedService = "其他服务"
 cols = ["PO", "物料编码", "物料型号", "物料描述", "数量", "成交总价"]
+tzd_field = "服务品名"
 
 if __name__ == "__main__":
-    getNoticeFileContent(
-        r"D:\xc_files\商务通知单\商务通知单(进供货)20250907084904.xlsm",
-        r"D:\xc_files\商务通知单\【模板】- 合同清单 - V4.0.xlsx",
-        r"D:\xc_files\商务通知单\result",
-        r"D:\xc_files\商务通知单\服务物料【厂商物料编码】对应关系表.xlsx")
+    """
+        notice_File: 商务通知单文件路径
+        save_Dir: 结果文件保存的文件夹（默认不变，可修改）
+        template_Path: 合同清单模板路径（默认不变）
+        relation_Path: 服务物料对应关系表路径（默认不变）
+    """
+    # notice_File = r'D:\xc_files\商务通知单\商务通知单(进供货)20250907084904.xlsm'
+    import sys
+    notice_File = ''
+    if sys.argv[1]:
+        notice_File = sys.argv[1]
 
-    # import glob
-    #
-    # filePath = glob.glob(r"E:\My_Project\神州数码\Uibot项目\华为商务通知单需求资料\商务通知单转发流程附加功能需求资料\最新模板和规则\商务通知单原文件\*")
-    # for path in filePath:
-    #     print(path)
-    #     result = getNoticeFileContent(path,
-    #                                   r"E:\My_Project\神州数码\Uibot项目\华为商务通知单需求资料\商务通知单转发流程附加功能需求资料\最新模板和规则\【模板】- 合同清单 - V4.0.xlsx",
-    #                                   r"E:\My_Project\神州数码\Uibot项目\华为商务通知单需求资料\商务通知单转发流程附加功能需求资料\最新模板和规则\商务通知单结果文件",
-    #                                   r"E:\My_Project\神州数码\Uibot项目\华为商务通知单需求资料\商务通知单转发流程附加功能需求资料\服务物料【厂商物料编码】对应关系表.xlsx")
-    #     print(result)
-    #     print("*" * 50)
+    save_Dir = r'D:\xc_files\商务通知单\result'
+    template_Path = r'D:\xc_files\商务通知单\【模板】- 合同清单 - V4.0.xlsx'
+    relation_Path = r'D:\xc_files\商务通知单\服务物料【厂商物料编码】对应关系表.xlsx'
+
+    # 检测文件是否存在
+    path_dict = {
+        '商务通知单路径': notice_File,
+        '结果保存路径': save_Dir,
+        '合同清单-模板': template_Path,
+        '服务物料【厂商物料编码】对应关系表': relation_Path
+    }
+    for name, path in path_dict.items():
+        if not os.path.exists(path):
+            print(f'{name} 路径不存在')
+
+    # 调用合同清单生成方法
+    result_path = getNoticeFileContent(notice_File, template_Path, save_Dir, relation_Path)
+    print(f'\n 合同清单已生成：{result_path}')
