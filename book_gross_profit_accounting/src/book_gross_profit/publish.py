@@ -12,7 +12,7 @@ from openpyxl import load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
 from .calc import AMOUNT_FIELDS, DATE_FIELDS, FIELD_NAMES, GROUP_HEADERS, OUTPUT_COLUMNS, RATE_FIELDS, ResultRow
-from .excel_io import sniff_format
+from .xlsx_patch import PatchError, patch_xlsx, sheet_names
 
 SHEET_NAME = '账面毛利'
 AMOUNT_FORMAT = '#,##0.00'
@@ -124,45 +124,54 @@ def _write_sheet(ws, rows: list[ResultRow]) -> None:
     _style_header(ws)
 
 
-def _backup_sheet(wb, ws, backup_dir: Path) -> Path:
+def _backup_sheet(target: Path, sheet_name: str, backup_dir: Path) -> Path:
     from openpyxl import Workbook
-    book = Workbook()
-    out = book.active
-    out.title = SHEET_NAME
-    for row in ws.iter_rows(values_only=True):
-        out.append(list(row))
+    wb = load_workbook(target, read_only=True)
+    try:
+        ws = wb[sheet_name]
+        book = Workbook()
+        out = book.active
+        out.title = SHEET_NAME
+        for row in ws.iter_rows(values_only=True):
+            out.append(list(row))
+    finally:
+        wb.close()
     backup_dir.mkdir(parents=True, exist_ok=True)
-    target = backup_dir / 'backup_账面毛利.xlsx'
-    book.save(target)
-    return target
+    path = backup_dir / 'backup_账面毛利.xlsx'
+    book.save(path)
+    return path
 
 
 def publish(target: Path, rows: list[ResultRow], overwrite: bool, run_id: str, backup_dir: Path) -> PublishResult:
     if not target.is_file():
         raise PublishError(f'销售明细文件不存在: {target}')
     try:
-        keep_vba = sniff_format(target) == 'xlsm'
-        wb = load_workbook(target, keep_vba=keep_vba)
+        names = sheet_names(target)
     except (OSError, Exception) as exc:  # noqa: BLE001
         raise PublishError(f'无法打开销售明细文件（可能被 Excel 占用）: {exc}') from exc
     backup = None
     sheet_name = SHEET_NAME
-    if SHEET_NAME in wb.sheetnames:
+    if SHEET_NAME in names:
         if overwrite:
-            backup = _backup_sheet(wb, wb[SHEET_NAME], backup_dir)
-            wb.remove(wb[SHEET_NAME])
+            backup = _backup_sheet(target, SHEET_NAME, backup_dir)
         else:
             sheet_name = f'{SHEET_NAME}_{run_id}'
-    ws = wb.create_sheet(sheet_name)
-    _write_sheet(ws, rows)
-    ws.sheet_properties.tabColor = 'FFC000'
 
     tmp = target.with_name(f'.{target.stem}.{run_id}.tmp{target.suffix}')
     try:
-        wb.save(tmp)
+        # 只替换/新增账面毛利 sheet，其余部件（含销售明细公式缓存、外链）原样保留
+        patch_xlsx(target, tmp, sheet_name, rows, _write_sheet)
     except PermissionError as exc:
+        tmp.unlink(missing_ok=True)
         raise PublishError(f'目标文件被占用，无法写入: {target}') from exc
-    _validate(tmp, sheet_name, len(rows))
+    except (PatchError, OSError) as exc:
+        tmp.unlink(missing_ok=True)
+        raise PublishError(f'写入账面毛利失败: {exc}') from exc
+    try:
+        _validate(tmp, sheet_name, len(rows))
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     try:
         os.replace(tmp, target)
     except PermissionError as exc:
