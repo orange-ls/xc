@@ -1,0 +1,12 @@
+.venv/
+.uv-cache/
+.uv-python/
+__pycache__/
+*.py[cod]
+config/config.yaml
+runtime/
+dist/
+build/
+*.spec
+.pytest_cache/
+files/

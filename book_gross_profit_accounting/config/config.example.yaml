@@ -1,0 +1,45 @@
+# 账面毛利核算工具配置文件。
+# 复制为 config.yaml 后按需修改；也可以直接在小程序界面修改网址、账号、密码和各项路径，界面会写回本文件。
+# 浏览器用户数据目录（browser.profile_dir）与运行模式（runtime.mode）不在界面展示，只能修改本文件。
+# config.yaml 含账号口令，已排除出 git，不要提交或随包分发。
+# 相对路径以本文件所在目录为基准（例如 ../files/...）。
+
+runtime:
+  mode: live            # demo：样例验证，结果写运行目录副本 / preview：真实站点只截图不导出 / live：正式执行
+
+huawei:
+  # 华为订单全字段报表页面
+  order_report_url: https://partner.huawei.com/eplusweb/#/cn/group/order-full-field-report?menuLeftStyle=true
+  # 登录华为伙伴网站的账号密码（首次登录自动填写；出现验证码时由人工在浏览器中完成）
+  account: '<华为账号>'
+  password: '<密码>'
+
+browser:
+  channel: chrome
+  # Chrome 用户数据目录（保存登录状态）。请用固定的专用目录，不要填下载文件夹或桌面。
+  profile_dir: C:/RPAProfiles/chrome/huawei/hfszsm
+
+paths:
+  # 销售明细（结果写回该文件的新 sheet“账面毛利”）
+  sales_detail: ../files/FY26-Q3销售明细.xlsx
+  # 两张外挂毛利表（只读）
+  margin_table: ../files/毛利表格2026.xlsx
+  margin_table_sup: ../files/【超聚变毛利表】2026.xlsx
+  # 浏览器默认下载路径（下载的订单全字段报表先落在这里）
+  browser_download_dir: ../runtime/downloads
+  # 订单全字段报表年度汇总表保存目录，文件名形如 订单全字段报表_20240101-20241231.xlsx
+  order_report_archive: ../runtime/order_report
+
+download:
+  segment_months: 3                  # 导出行数有限制，按几个月一片下载，再按年合并
+  export_start_date: '2024-01-01'    # 没有年度文件时从该日期开始下载
+
+export:
+  poll_interval_seconds: 10          # “我的导出”刷新间隔
+  timeout_seconds: 1800             # 等待导出完成的最长时间
+
+login:
+  wait_seconds: 600                 # 等待人工登录/验证码的最长时间
+
+match:
+  amount_tolerance: 1               # 金额“相等”判定容差（元）
