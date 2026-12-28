@@ -518,41 +518,40 @@ def handleMovementDetail(addfilePath, finalPath, dateFlag, finalPathAdd, BO_file
             continue
         # 获取该index的数据
         indexDf = df_pivot.loc[index_, :]
+        # loc命中单条时返回Series，统一转成单行DataFrame，避免列名与(参照,记帐日期)索引丢失
+        if isinstance(indexDf, pd.Series):
+            indexDf = indexDf.to_frame().T
+            indexDf.index = pd.MultiIndex.from_tuples([index_], names=df_pivot.index.names)
         nowIndex = indexDf.index
         # 重置索引，否则index相同无法依据index删除指定数据
         indexDf = indexDf.reset_index(drop=True)
 
         indexDf_add = df_pivot_add.loc[index_, :]
+        if isinstance(indexDf_add, pd.Series):
+            indexDf_add = indexDf_add.to_frame().T
+            indexDf_add.index = pd.MultiIndex.from_tuples([index_], names=df_pivot_add.index.names)
         nowIndex_add = indexDf_add.index
         # 重置索引，否则index相同无法依据index删除指定数据
         indexDf_add = indexDf_add.reset_index(drop=True)
 
-        # 判断该index截取的数据是否为多条,需要重新整合格式
-        if isinstance(indexDf, pd.core.frame.DataFrame):
-            # 获取两个分别只包括Z29/Z30的数据,并合并
-            df_temp_z29 = indexDf.drop(index=indexDf[indexDf["Z29批次"] == ""].index)[
-                newColumns[:2]].reset_index(drop=True)
-            df_temp_z30 = indexDf.drop(index=indexDf[indexDf["Z30批次"] == ""].index)[
-                newColumns[2:]].reset_index(drop=True)
-        if isinstance(indexDf_add, pd.core.frame.DataFrame):
-            # 新增字段表的处理
-            df_temp_z29_add = indexDf_add.drop(index=indexDf_add[indexDf_add["Z29批次"] == ""].index)[
-                newColumns_add[:4]].reset_index(drop=True)
-            df_temp_z30_add = indexDf_add.drop(index=indexDf_add[indexDf_add["Z30批次"] == ""].index)[
-                newColumns_add[4:]].reset_index(drop=True)
+        # 两张表分组行数可能不一致（新增字段表多了物料维度），需各自独立按Z29/Z30拆分并左右合并
+        # 获取两个分别只包括Z29/Z30的数据,并合并
+        df_temp_z29 = indexDf.drop(index=indexDf[indexDf["Z29批次"] == ""].index)[
+            newColumns[:2]].reset_index(drop=True)
+        df_temp_z30 = indexDf.drop(index=indexDf[indexDf["Z30批次"] == ""].index)[
+            newColumns[2:]].reset_index(drop=True)
+        temp_df = df_temp_z29.join(df_temp_z30, how="outer")
+        temp_df.index = nowIndex[:temp_df.shape[0]]
+        newDf = newDf.append(temp_df)
 
-            temp_df = df_temp_z29.join(df_temp_z30, how="outer")
-            temp_df.index = nowIndex[:temp_df.shape[0]]
-            newDf = newDf.append(temp_df)
-
-            temp_df_add = df_temp_z29_add.join(df_temp_z30_add, how="outer")
-            temp_df_add.index = nowIndex_add[:temp_df_add.shape[0]]
-            newDf_add = newDf_add.append(temp_df_add)
-
-        # index数据仅一条，直接合并到结果df
-        else:
-            newDf = newDf.append(indexDf)
-            newDf_add = newDf_add.append(indexDf_add)
+        # 新增字段表的处理
+        df_temp_z29_add = indexDf_add.drop(index=indexDf_add[indexDf_add["Z29批次"] == ""].index)[
+            newColumns_add[:4]].reset_index(drop=True)
+        df_temp_z30_add = indexDf_add.drop(index=indexDf_add[indexDf_add["Z30批次"] == ""].index)[
+            newColumns_add[4:]].reset_index(drop=True)
+        temp_df_add = df_temp_z29_add.join(df_temp_z30_add, how="outer")
+        temp_df_add.index = nowIndex_add[:temp_df_add.shape[0]]
+        newDf_add = newDf_add.append(temp_df_add)
         completeList.append(index_)
 
 
