@@ -38,8 +38,23 @@ class ExportResult:
     message: str = ''
 
 
+def login_frame(page: Page):
+    """返回处于登录页的 frame（含主页面与子 iframe）；未检测到返回 None。
+    登录页可能整页跳转，也可能只渲染在报表 iframe 内（主页面 URL 仍为 partner 报表地址），
+    所以必须逐 frame 查 URL 与密码框，不能只看主页面。"""
+    for root in [page] + [f for f in page.frames if f is not page.main_frame]:
+        try:
+            if LOGIN_URL_PART in root.url:
+                return root
+            if root.locator('input[type="password"]').count() > 0:
+                return root
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
 def is_login_page(page: Page) -> bool:
-    return LOGIN_URL_PART in page.url or page.locator('input[type="password"]').count() > 0
+    return login_frame(page) is not None
 
 
 def next_task_earliest(task_time: datetime, last_created: datetime | None) -> datetime:
@@ -181,14 +196,27 @@ class HuaweiExporter:
         """主页面与所有子 frame，按顺序尝试定位。"""
         return [page] + [f for f in page.frames if f is not page.main_frame]
 
-    def _wait_report_form(self, page: Page, timeout: float = 60_000) -> bool:
-        """等待报表查询表单渲染出来（不等 networkidle：页面有长连接，每次都会白等满超时）。"""
-        try:
-            self._report_frame(page).get_by_text('订单激活开始日期', exact=False).first.wait_for(timeout=timeout)
-            page.wait_for_timeout(600)
-            return True
-        except Exception:  # noqa: BLE001
-            return False
+    def _wait_report_form(self, page: Page, timeout: float = 60_000) -> str:
+        """等待报表查询表单渲染出来，返回 ready / login / timeout。
+        不等 networkidle（页面有长连接，每次都会白等满超时）；
+        轮询时一旦发现被重定向到登录页立即返回 login，避免会话失效时在登录页白等满 60 秒。"""
+        deadline = datetime.now().timestamp() + timeout / 1000
+        frame = self._report_frame(page)
+        while True:
+            try:
+                if is_login_page(page):
+                    return 'login'
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                if frame.get_by_text('订单激活开始日期', exact=False).first.count():
+                    page.wait_for_timeout(600)
+                    return 'ready'
+            except Exception:  # noqa: BLE001
+                pass
+            if datetime.now().timestamp() >= deadline:
+                return 'timeout'
+            page.wait_for_timeout(500)
 
     def _dump_page(self, page: Page) -> None:
         """导出报表页文本与结构（含 iframe），用于校对定位。"""
@@ -301,21 +329,20 @@ class HuaweiExporter:
         self._settle(page)
         if not is_login_page(page):
             self.ctx.log('华为站点登录状态正常')
-            self._save_state()
             return
         account = self.cfg.get('huawei.account')
         password = self.cfg.get('huawei.password')
         if not account or not password or str(account).startswith('<'):
             if not self._wait_manual_login(page, '检测到华为登录页，请在浏览器中手动登录后继续', wait):
                 raise ExportError('等待人工登录超时')
-            self._save_state()
             return
         try:
-            # Uniportal 登录表单（Element UI）：#username / #password / #login-btn
-            user = page.locator('#username, input[autocomplete="username"], input[type="text"]:visible').first
+            # Uniportal 登录表单（Element UI）：#username / #password / #login-btn，表单可能在 iframe 内
+            frame = login_frame(page) or page
+            user = frame.locator('#username, input[autocomplete="username"], input[type="text"]:visible').first
             user.fill(str(account))
-            page.locator('#password, input[type="password"]').first.fill(str(password))
-            page.locator('#login-btn').first.click(timeout=10_000)
+            frame.locator('#password, input[type="password"]').first.fill(str(password))
+            frame.locator('#login-btn').first.click(timeout=10_000)
         except Exception as exc:  # noqa: BLE001
             self._shot(page, 'login-failed', force=True)
             raise ExportError(f'自动填写登录表单失败: {exc}') from exc
@@ -324,7 +351,6 @@ class HuaweiExporter:
             self._shot(page, 'login-timeout', force=True)
             raise ExportError('等待人工完成登录超时')
         self.ctx.log('华为站点登录成功')
-        self._save_state()
 
     def _wait_manual_login(self, page: Page, message: str, wait: float) -> bool:
         self.ctx.emit('needs_user', message=message, timeout_seconds=wait)
@@ -341,6 +367,22 @@ class HuaweiExporter:
             page.wait_for_timeout(500)
         return False
 
+    def _ensure_report_ready(self, page: Page, url: str, login_rounds: int = 2) -> str:
+        """确认已登录且报表查询表单已渲染，返回 ready / login / timeout。
+        报表页是 SPA：会话 Cookie 过期时先正常打开 partner 壳页，随后才被前端跳到 Uniportal 登录页，
+        所以不能只看打开瞬间的 URL 是否登录页，必须边等表单边监视重定向，发现登录页就走登录流程再回来。"""
+        for _ in range(login_rounds + 1):
+            state = 'login' if is_login_page(page) else self._wait_report_form(page)
+            if state != 'login':
+                return state
+            self.ctx.log('华为站点跳转到登录页，会话已失效，开始登录')
+            self.ensure_logged_in(page)
+            # 登录后可能停在伙伴工作台首页而非报表页，需重新打开报表页
+            if 'order-full-field-report' not in page.url:
+                page.goto(url, wait_until='domcontentloaded')
+                self._settle(page)
+        return 'login'
+
     # ---------- 导出 ----------
     def export_segment(self, page: Page, start: datetime, end: datetime, preview: bool) -> ExportResult:
         self._preview = preview
@@ -348,11 +390,13 @@ class HuaweiExporter:
         if not url:
             raise ExportError('未配置 huawei.order_report_url')
         page.goto(url, wait_until='domcontentloaded')
-        self.ensure_logged_in(page)
-        if 'partner.huawei.com' not in page.url:
-            page.goto(url, wait_until='domcontentloaded')
+        self._settle(page)
+        state = self._ensure_report_ready(page, url)
         self.ctx.log(f'当前页面: {page.url}')
-        ready = self._wait_report_form(page)
+        ready = state == 'ready'
+        if ready:
+            # 表单渲染出来才证明会话真正有效，此时保存登录状态，避免把失效 Cookie 当有效状态写回
+            self._save_state()
         if preview or not ready:
             # preview 留校对图；live 只在表单没渲染出来（异常）时留图
             self._shot(page, 'report-page', force=True)
@@ -360,6 +404,8 @@ class HuaweiExporter:
         if preview:
             return ExportResult(status='success', message='preview：已打开报表页并截图，未提交导出')
         if not ready:
+            if state == 'login':
+                raise ExportError(f'华为站点登录未完成，当前仍停留在登录页 {page.url}')
             raise ExportError(f'报表页 {page.url} 未在预期时间内渲染出查询表单，请查看截图')
         # 上一片导出任务成功后残留的“提示信息”弹窗会遮住表单，不关掉无法点日期输入框
         self._dismiss_dialogs(page)
