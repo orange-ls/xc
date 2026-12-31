@@ -1,0 +1,12 @@
+{
+  "email": "2606723705@qq.com",
+  "password": "Ls227627",
+  "my_url": "https://viewturbo.net/zh/my",
+  "login_url": "https://viewturbo.net/zh/login",
+  "headless": true,
+  "proxy": "",
+  "retry_times": 3,
+  "timeout_ms": 60000,
+  "slow_mo_ms": 50,
+  "save_login_state": true
+}
